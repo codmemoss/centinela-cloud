@@ -10,13 +10,15 @@ import path from 'path';
  */
 export class PersistentFileStore implements IMemoryStore {
   private dataDir = path.resolve(process.cwd(), 'data');
+  private archiveDir = path.resolve(process.cwd(), 'data', 'archivados');
   private filePath = path.resolve(process.cwd(), 'data', 'centinela_memory.json');
   private kvPath = path.resolve(process.cwd(), 'data', 'centinela_kv.json');
   private txtPath = path.resolve(process.cwd(), 'BANCO_DE_MEMORIA.txt');
   private txtConversacionesPath = path.resolve(process.cwd(), 'HISTORIAL_CONVERSACIONES.txt');
   private store: Map<string, ChatMessage[]> = new Map();
   private kvStore: Map<string, string> = new Map();
-  private maxHistory: number = 50;
+  private readonly PERIOD_START_KEY = 'system:historyPeriodStart';
+  private readonly ROTATION_MONTHS = 6;
 
   constructor() {
     this.init();
@@ -41,10 +43,83 @@ export class PersistentFileStore implements IMemoryStore {
           this.kvStore.set(key, val as string);
         }
       }
+      // Inicializar fecha de inicio del período de 6 meses si no existe
+      if (!this.kvStore.has(this.PERIOD_START_KEY)) {
+        const earliest = this.findEarliestMessageDate() ?? new Date();
+        this.kvStore.set(this.PERIOD_START_KEY, earliest.toISOString());
+      }
+      this.checkSemesterRotation();
       this.persistTextFiles();
       console.log(`📁 Memoria persistente local cargada (${this.store.size} sesiones, ${this.kvStore.size} datos clave).`);
     } catch (err) {
       console.error('Error al inicializar almacenamiento local de memoria:', err);
+    }
+  }
+
+  /** Obtiene la fecha más antigua registrada en las conversaciones actuales. */
+  private findEarliestMessageDate(): Date | null {
+    let earliest: number | null = null;
+    for (const messages of this.store.values()) {
+      for (const msg of messages) {
+        const ts = Date.parse(msg.timestamp);
+        if (!Number.isNaN(ts) && (earliest === null || ts < earliest)) {
+          earliest = ts;
+        }
+      }
+    }
+    return earliest !== null ? new Date(earliest) : null;
+  }
+
+  /** Calcula la fecha exacta en que se cumplen 6 meses desde el inicio del período. */
+  private getNextRotationDate(start: Date): Date {
+    const next = new Date(start.getTime());
+    next.setMonth(next.getMonth() + this.ROTATION_MONTHS);
+    return next;
+  }
+
+  /**
+   * Verifica si ya pasaron 6 meses desde el inicio del Bloc de notas actual.
+   * Si se cumplieron, archiva el archivo actual y crea uno nuevo limpio para el siguiente semestre.
+   */
+  private checkSemesterRotation(now: Date = new Date()): void {
+    const rawStart = this.kvStore.get(this.PERIOD_START_KEY);
+    const start = rawStart ? new Date(rawStart) : now;
+    if (Number.isNaN(start.getTime())) {
+      this.kvStore.set(this.PERIOD_START_KEY, now.toISOString());
+      return;
+    }
+
+    const rotationDue = this.getNextRotationDate(start);
+    if (now < rotationDue) {
+      return;
+    }
+
+    // Se cumplieron los 6 meses: archivar historial actual y comenzar un Bloc de notas nuevo
+    try {
+      if (!fs.existsSync(this.archiveDir)) {
+        fs.mkdirSync(this.archiveDir, { recursive: true });
+      }
+      const startLabel = start.toISOString().slice(0, 7);
+      const endLabel = now.toISOString().slice(0, 7);
+      const baseName = `HISTORIAL_CONVERSACIONES_${startLabel}_a_${endLabel}`;
+
+      // Asegurar que el archivo .txt refleje todo antes de archivarlo
+      if (fs.existsSync(this.txtConversacionesPath)) {
+        const archiveTxt = path.join(this.archiveDir, `${baseName}.txt`);
+        fs.copyFileSync(this.txtConversacionesPath, archiveTxt);
+      }
+      if (fs.existsSync(this.filePath)) {
+        const archiveJson = path.join(this.archiveDir, `centinela_memory_${startLabel}_a_${endLabel}.json`);
+        fs.copyFileSync(this.filePath, archiveJson);
+      }
+
+      // Reiniciar historial activo para el nuevo Bloc de notas de 6 meses
+      this.store.clear();
+      this.kvStore.set(this.PERIOD_START_KEY, now.toISOString());
+      this.persist();
+      console.log(`📦 [Memoria] Rotación semestral (6 meses) completada: archivado en ${baseName}.txt`);
+    } catch (err) {
+      console.error('Error al rotar el historial semestral:', err);
     }
   }
 
@@ -78,10 +153,15 @@ export class PersistentFileStore implements IMemoryStore {
 
       fs.writeFileSync(this.txtPath, memTxt, 'utf8');
 
-      // 2. HISTORIAL COMPLETO DE CONVERSACIONES (Para Bloc de notas)
+      // 2. HISTORIAL COMPLETO DE CONVERSACIONES (Para Bloc de notas — rotación cada 6 meses)
+      const periodStartRaw = this.kvStore.get(this.PERIOD_START_KEY);
+      const periodStart = periodStartRaw ? new Date(periodStartRaw) : new Date();
+      const nextRotation = this.getNextRotationDate(periodStart);
+
       let convTxt = '================================================================\r\n';
       convTxt += '💬 HISTORIAL DE CONVERSACIONES CON CENTINELA (BLOC DE NOTAS)\r\n';
       convTxt += `Usuario: Luis Guillermo (ID: 8652239367)\r\n`;
+      convTxt += `Inicio del período: ${periodStart.toLocaleDateString('es-ES')} | Próximo archivo nuevo (6 meses): ${nextRotation.toLocaleDateString('es-ES')}\r\n`;
       convTxt += `Última actualización: ${new Date().toLocaleString('es-ES')}\r\n`;
       convTxt += '================================================================\r\n\r\n';
 
@@ -128,15 +208,14 @@ export class PersistentFileStore implements IMemoryStore {
   }
 
   async addMessage(userId: string, role: 'user' | 'model' | 'system', content: string): Promise<void> {
+    this.checkSemesterRotation();
     const list = this.store.get(userId) || [];
     list.push({
       role,
       content,
       timestamp: new Date().toISOString(),
     });
-    if (list.length > this.maxHistory) {
-      list.splice(0, list.length - this.maxHistory);
-    }
+    // Se conserva todo el historial completo del período de 6 meses sin recorte de 50 mensajes
     this.store.set(userId, list);
     this.persist();
   }

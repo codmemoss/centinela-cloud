@@ -146,8 +146,8 @@ export async function bootstrap() {
   // --- Servidor de diagnóstico (HTTPS en local, HTTP plano detrás del proxy de nube) ---
   const healthPort = Number(process.env.PORT || config.PORT || 7860);
 
-  // Carga de opciones TLS desde el almacén de certificados
-  const getTlsOptions = (): https.ServerOptions => {
+  // Carga de opciones TLS desde el almacén de certificados (opcional en producción cloud)
+  const getTlsOptions = (): https.ServerOptions | null => {
     const pfxPath = path.resolve(process.cwd(), 'certs', 'server.pfx');
     if (fs.existsSync(pfxPath)) {
       return {
@@ -155,7 +155,6 @@ export async function bootstrap() {
         passphrase: 'centinela123',
       };
     }
-    // Fallback relativo por si la ejecución ocurre desde subcarpetas
     const fallbackPath = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '../certs/server.pfx');
     if (fs.existsSync(fallbackPath)) {
       return {
@@ -163,7 +162,7 @@ export async function bootstrap() {
         passphrase: 'centinela123',
       };
     }
-    throw new Error('Certificado TLS (certs/server.pfx) no encontrado.');
+    return null;
   };
 
   const tlsOptions = getTlsOptions();
@@ -197,13 +196,18 @@ export async function bootstrap() {
     !!process.env.FLY_APP_NAME ||
     !!process.env.KOYEB_APP_NAME ||
     process.env.CENTINELA_TLS === '0';
+
+  if (!isCloudProd && !tlsOptions) {
+    throw new Error('Certificado TLS (certs/server.pfx) requerido en modo local HTTPS.');
+  }
+
   const healthServer = isCloudProd
     ? http.createServer(healthHandler)
-    : https.createServer(tlsOptions, healthHandler);
+    : https.createServer(tlsOptions!, healthHandler);
 
   const secondaryPort = healthPort === 7860 ? 7861 : (healthPort + 1);
-  const secondaryServer = isCloudProd
-    ? https.createServer(tlsOptions, healthHandler)
+  const secondaryServer: http.Server | https.Server | null = isCloudProd
+    ? (tlsOptions ? https.createServer(tlsOptions, healthHandler) : null)
     : http.createServer((req, res) => {
         const host = req.headers.host?.split(':')[0] || 'localhost';
         res.writeHead(301, { Location: `https://${host}:${healthPort}${req.url || '/'}` });
@@ -219,13 +223,15 @@ export async function bootstrap() {
     }
   });
 
-  secondaryServer.listen(secondaryPort, '0.0.0.0', () => {
-    if (isCloudProd) {
-      console.log(`🔒 Servidor HTTPS interno activo en puerto ${secondaryPort}`);
-    } else {
-      console.log(`🔄 Redireccionador HTTP → HTTPS activo en puerto ${secondaryPort}`);
-    }
-  });
+  if (secondaryServer) {
+    secondaryServer.listen(secondaryPort, '0.0.0.0', () => {
+      if (isCloudProd) {
+        console.log(`🔒 Servidor HTTPS interno activo en puerto ${secondaryPort}`);
+      } else {
+        console.log(`🔄 Redireccionador HTTP → HTTPS activo en puerto ${secondaryPort}`);
+      }
+    });
+  }
 
   bot.start({
     onStart: (botInfo) => {
@@ -242,7 +248,7 @@ export async function bootstrap() {
   const shutdown = async () => {
     console.log('\n🛑 Deteniendo Centinela de forma segura...');
     healthServer.close();
-    secondaryServer.close();
+    secondaryServer?.close();
     await bot.stop();
     process.exit(0);
   };
