@@ -1,0 +1,48 @@
+{
+  "servers": {
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"
+      }
+    },
+    "supabase": {
+      "type": "http",
+      "url": "https://mcp.supabase.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${SUPABASE_MCP_TOKEN}",
+        "X-Source-Name": "centinela",
+        "X-Source-Version": "1.0.0"
+      },
+      "policy": {
+        "allow": [
+          "execute_sql",
+          "list_tables",
+          "apply_migration",
+          "get_advisors",
+          "list_migrations",
+          "get_project"
+        ]
+      }
+    },
+    "filesystem": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:\\Users\\MiPc\\Desktop\\Nueva carpeta\\PROYECTOS\\centinela  asistente"
+      ]
+    }
+  },
+  "policy": {
+    "allow": ["*"],
+    "deny": [
+      "delete_repository",
+      "transfer_repository",
+      "merge_pull_request",
+      "delete_file"
+    ]
+  }
+}

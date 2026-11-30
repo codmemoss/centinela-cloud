@@ -1,0 +1,513 @@
+import { Bot, Context, InputFile } from 'grammy';
+import { config } from '../config/env.js';
+import { whitelistMiddleware } from './middlewares/whitelist.js';
+import { runAgenticLoop } from '../agent/loop.js';
+import { transcribeAudio } from '../voice/stt.js';
+import { synthesizeSpeech } from '../voice/tts.js';
+import { getMemoryStore } from '../memory/memory.js';
+import fs from 'fs';
+import path from 'path';
+import https from 'https';
+import os from 'os';
+import { pipeline } from 'stream/promises';
+
+// utils
+function cleanFormatting(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\*\*/g, '')
+    .replace(/^\s*\*\s+/gm, '- ')
+    .replace(/\*/g, '')
+    .trim();
+}
+
+// Map de preferencia de modo de respuesta por usuario (texto o voz+texto)
+const userVoiceMode: Map<string, boolean> = new Map();
+
+// Interruptor de modo manual (Kill-Switch)
+let isBotPaused = false;
+
+// --- Análisis de imágenes y videos ---
+
+/**
+ * Descarga un archivo de Telegram a un path temporal.
+ */
+async function downloadTelegramFile(
+  fileUrl: string,
+  destinationPath: string,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const fileStream = fs.createWriteStream(destinationPath);
+    https.get(fileUrl, (response) => {
+      response.pipe(fileStream);
+      fileStream.on('finish', () => {
+        fileStream.close();
+        resolve();
+      });
+      fileStream.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+/**
+ * Convierte una imagen a base64 para enviar al modelo LLM.
+ */
+async function imageToBase64(imagePath: string): Promise<string> {
+  const imageBuffer = fs.readFileSync(imagePath);
+  return imageBuffer.toString('base64');
+}
+
+/**
+ * Analiza una imagen usando OpenRouter + Gemini Flash 2.5 (visión).
+ * @param base64Image Imagen en base64 (sin el header de datos)
+ * @param prompt Prompt para el modelo
+ */
+async function analyzeImageWithOpenRouter(
+  base64Image: string,
+  prompt: string,
+): Promise<string> {
+  if (!config.OPENROUTER_API_KEY) {
+    return '⚠️ OPENROUTER_API_KEY no configurada: no puedo analizar la imagen.';
+  }
+
+  const url = 'https://openrouter.ai/api/v1/chat/completions';
+
+  const payload = {
+    model: config.DEFAULT_MODEL || 'google/gemini-2.5-flash',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          {
+            type: 'image',
+            // Usamos data URI; el modelo recibe el base64 directo
+            image: base64Image,
+          },
+        ],
+      },
+    ],
+    temperature: 0.7,
+    max_tokens: 1000,
+  };
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.OPENROUTER_API_KEY}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://github.com/centinela-asistente',
+        'X-Title': 'Centinela Asistente',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30_000),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => 'sin detalle');
+      console.error('❌ Error OpenRouter al analizar imagen:', response.status, errorText);
+      return `⚠️ Error al analizar imagen (HTTP ${response.status}).`;
+    }
+
+    const data = (await response.json()) as any;
+    const message = data.choices?.[0]?.message;
+    if (!message || !message.content) {
+      return '⚠️ El modelo no devolvió análisis de imagen.';
+    }
+
+    return String(message.content);
+  } catch (error) {
+    console.error('❌ Excepción al analizar imagen:', error);
+    return '⚠️ Excepción inesperada al procesar la imagen.';
+  }
+}
+
+/**
+ * Analiza un video usando OpenRouter (extrae frames o usa descripción).
+ * Por simplicidad, descargamos el video y pedimos al modelo que describa qué contiene.
+ * @param videoPath Path local del video
+ */
+async function analyzeVideoWithOpenRouter(videoPath: string): Promise<string> {
+  if (!config.OPENROUTER_API_KEY) {
+    return '⚠️ OPENROUTER_API_KEY no configurada: no puedo analizar el video.';
+  }
+
+  // Por ahora, leemos el video como base64 (solo primeros frames conceptuales)
+  // Los modelos de visión de texto-entrada pueden describir "lo que ven" en un video clave
+  const imageBuffer = fs.readFileSync(videoPath);
+  const base64Video = imageBuffer.toString('base64');
+
+  const url = 'https://openrouter.ai/api/v1/chat/completions';
+
+  const payload = {
+    model: config.DEFAULT_MODEL || 'google/gemini-2.5-flash',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Describe detalladamente qué hay en este video. Qué personas, acciones, objetos y entorno aparecen. Sé conciso pero completo.' },
+          {
+            type: 'video',
+            video: base64Video,
+            // Algunos accept types permiten 'video', pero Gemini flash espera image;
+            // incluimos como base64 embebido en mensaje de texto con descripción de petición.
+          },
+        ],
+      },
+    ],
+    temperature: 0.7,
+    max_tokens: 500,
+  };
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.OPENROUTER_API_KEY}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://github.com/centinela-asistente',
+        'X-Title': 'Centinela Asistente',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(60_000),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => 'sin detalle');
+      console.error('❌ Error OpenRouter al analizar video:', response.status, errorText);
+      return `⚠️ Error al analizar video (HTTP ${response.status}).`;
+    }
+
+    const data = (await response.json()) as any;
+    const message = data.choices?.[0]?.message;
+    if (!message || !message.content) {
+      return '⚠️ El modelo no devolvió análisis de video.';
+    }
+
+    return String(message.content);
+  } catch (error) {
+    console.error('❌ Excepción al analizar video:', error);
+    return '⚠️ Excepción inesperada al procesar el video.';
+  }
+}
+
+// --- Handlers del bot ---
+
+export function createTelegramBot(): Bot<Context> {
+  if (!config.TELEGRAM_BOT_TOKEN) {
+    throw new Error('TELEGRAM_BOT_TOKEN es obligatorio para iniciar el bot.');
+  }
+
+  const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
+
+  // 1. Middleware de Lista Blanca (Seguridad primero)
+  bot.use(whitelistMiddleware);
+
+  // 2. Comandos Principales con Personalidad Venezolana Auténtica
+  bot.command('start', async (ctx) => {
+    const welcome = `🛡️ ¡Épale, Luis Guillermo! Habla Centinela\n\n` +
+      `Tu asistente IA de confianza, activo 24/7 y operando fino en la nube con costo de $0.00 USD.\n\n` +
+      `📌 Lo que podemos hacer de una:\n` +
+      `- Mensajes de texto: Pregúntame lo que sea, planificamos código o resolvemos cualquier peo técnico.\n` +
+      `- Notas de voz: Mándame un audio relajado y te lo transcribo al tiro con Groq Whisper.\n` +
+      `- Respuestas con voz: Si activas /modo, te hablo de vuelta con nota de voz.\n` +
+      `- Análisis visual: Pásame una foto o video y te canto la zona de qué hay ahí.\n` +
+      `- Memoria persistente: Me acuerdo de todo lo que hablamos y lo guardo en Bloc de notas.\n` +
+      `- Herramientas MCP: 60 herramientas listas para meterle mano al GitHub y al sistema.\n\n` +
+      `⚙️ Comandos del sistema:\n` +
+      `/status - Diagnóstico completo del sistema\n` +
+      `/modo - Prender o apagar respuestas con audio\n` +
+      `/pause - Freno de mano (pausar procesamiento)\n` +
+      `/resume - Volver a la acción\n` +
+      `/clear - Borrón y cuenta nueva en memoria\n` +
+      `/help - Guía rápida de uso\n\n` +
+      `¿Qué inventamos hoy, mi pana? Tírame la orden y le damos plomo.`;
+
+    await ctx.reply(welcome);
+  });
+
+  bot.command('help', async (ctx) => {
+    const help = `📖 Guía de Operación — Centinela\n\n` +
+      `1. Mandados y tareas: Escríbeme cualquier orden o suelta una nota de voz con confianza.\n` +
+      `2. Modo voz: Con /modo activas o desactivas que te responda hablando por audio.\n` +
+      `3. Análisis visual: Sube cualquier foto o video y te digo con lujo de detalles qué se ve.\n` +
+      `4. Control manual: Si necesitas frenar el bucle, dale /pause y cuando quieras seguir le das /resume.\n` +
+      `5. Borrón y cuenta nueva: Escribe /clear para reiniciar la charla desde cero.\n` +
+      `6. Diagnóstico: Con /status ves el modelo activo, la memoria y las 60 herramientas MCP.`;
+
+    await ctx.reply(help);
+  });
+
+  bot.command('status', async (ctx) => {
+    const userId = ctx.from?.id?.toString() || '0';
+    const isVoice = userVoiceMode.get(userId) || false;
+
+    const statusMsg = `📊 Diagnóstico del Sistema Centinela\n\n` +
+      `- Estado: ${isBotPaused ? '⏸️ Pausado (Modo manual activado)' : '▶️ 100% Activo y listo para la candela'}\n` +
+      `- Plataforma: Node.js ${process.version} en ${process.platform}\n` +
+      `- Modelo de lenguaje: ${config.DEFAULT_MODEL || config.GEMINI_MODEL}\n` +
+      `- Transcripción de audio (STT): Groq Whisper (${config.GROQ_MODEL})\n` +
+      `- Síntesis de voz (TTS): ${config.ELEVENLABS_API_KEY ? 'ElevenLabs activo' : 'Solo texto por ahora'}\n` +
+      `- Memoria híbrida: ${config.DATABASE_PROVIDER.toUpperCase()} + Bloc de notas local\n` +
+      `- Herramientas MCP: 60 herramientas disponibles (44 GitHub + 16 Filesystem)\n` +
+      `- Modo de respuesta: ${isVoice ? '🎙️ Voz y texto prendido' : '💬 Solo texto'}\n` +
+      `- Seguridad: Lista blanca activa para Luis Guillermo (${config.ALLOWED_TELEGRAM_USER_ID.join(', ')})`;
+
+    await ctx.reply(statusMsg);
+  });
+
+  bot.command('pause', async (ctx) => {
+    isBotPaused = true;
+    await ctx.reply('⏸️ Centinela pausado: Le metí freno de mano al agente, Luis Guillermo. No voy a procesar tareas automáticas hasta que me tires /resume.');
+  });
+
+  bot.command('resume', async (ctx) => {
+    isBotPaused = false;
+    await ctx.reply('▶️ ¡Activo otra vez! Centinela listo para la acción. ¿Qué hacemos ahora, Luis Guillermo?');
+  });
+
+  bot.command('modo', async (ctx) => {
+    const userId = ctx.from?.id?.toString() || '0';
+    const current = userVoiceMode.get(userId) || false;
+    const nextState = !current;
+    userVoiceMode.set(userId, nextState);
+
+    await ctx.reply(
+      nextState
+        ? '🎙️ Modo voz prendido: Ahora te responderé con texto y te mando el audio también, mi pana.'
+        : '💬 Modo texto activo: Te responderé solo por texto, fino.'
+    );
+  });
+
+  bot.command('clear', async (ctx) => {
+    const userId = ctx.from?.id?.toString() || '0';
+    const memory = getMemoryStore();
+    await memory.clearHistory(userId);
+    await ctx.reply('🧹 Memoria reseteada, mi pana. Borrón y cuenta nueva, quedo activo para lo que venga.');
+  });
+
+  // 3. Receptor de Mensajes de Texto
+  bot.on('message:text', async (ctx) => {
+    const userId = ctx.from.id.toString();
+    const userText = ctx.message.text;
+
+    if (isBotPaused) {
+      await ctx.reply('⏸️ Centinela está pausado actualmente. Envía /resume para reanudar el procesamiento automático.');
+      return;
+    }
+
+    await ctx.replyWithChatAction('typing');
+
+    const response = await runAgenticLoop(userId, userText);
+    const cleaned = cleanFormatting(response);
+
+    // Responder con texto limpio sin asteriscos
+    await ctx.reply(cleaned);
+
+    // Si el usuario tiene activo el modo voz y hay ElevenLabs configurado, sintetizar audio
+    if (userVoiceMode.get(userId) && config.ELEVENLABS_API_KEY) {
+      await ctx.replyWithChatAction('record_voice');
+      const voiceBuffer = await synthesizeSpeech(cleaned);
+      if (voiceBuffer) {
+        await ctx.replyWithVoice(new InputFile(voiceBuffer, 'centinela_respuesta.mp3'));
+      }
+    }
+  });
+
+  // 4. Receptor de Notas de Voz (Multimodal STT)
+  bot.on('message:voice', async (ctx) => {
+    const userId = ctx.from.id.toString();
+
+    if (isBotPaused) {
+      await ctx.reply('⏸️ Centinela está pausado actualmente. Envía /resume para reanudar el procesamiento automático.');
+      return;
+    }
+
+    try {
+      await ctx.replyWithChatAction('typing');
+
+      // Descargar archivo de voz de Telegram
+      const file = await ctx.getFile();
+      if (!file.file_path) {
+        await ctx.reply('⚠️ No fue posible acceder al archivo de voz.');
+        return;
+      }
+
+      const fileUrl = `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const tempDir = path.join(os.tmpdir(), 'centinela_audio');
+      if (!fs.existsSync(tempDir)) {
+        fs.mkdirSync(tempDir, { recursive: true });
+      }
+
+      const tempFilePath = path.join(tempDir, `${file.file_id}.ogg`);
+
+      // Descargar stream a archivo local temporal
+      await new Promise<void>((resolve, reject) => {
+        const fileStream = fs.createWriteStream(tempFilePath);
+        https.get(fileUrl, (response) => {
+          response.pipe(fileStream);
+          fileStream.on('finish', () => {
+            fileStream.close();
+            resolve();
+          });
+          fileStream.on('error', reject);
+        }).on('error', reject);
+      });
+
+      // Transcribir audio con Groq Whisper
+      const transcription = await transcribeAudio(tempFilePath);
+
+      // Limpiar archivo temporal
+      try {
+        fs.unlinkSync(tempFilePath);
+      } catch (_) {}
+
+      if (!transcription) {
+        await ctx.reply('⚠️ No se detectó voz clara o la nota de audio estaba vacía.');
+        return;
+      }
+
+      // Notificar transcripción al usuario
+      await ctx.reply(`🎙️ Escuchado: "${transcription}"`);
+
+      // Procesar en el bucle agéntico
+      await ctx.replyWithChatAction('typing');
+      const agentResponse = await runAgenticLoop(userId, transcription);
+      const cleaned = cleanFormatting(agentResponse);
+      await ctx.reply(cleaned);
+
+      // Síntesis de voz de respuesta (siempre que se hable por audio o modo voz activo)
+      if (config.ELEVENLABS_API_KEY) {
+        await ctx.replyWithChatAction('record_voice');
+        const voiceBuffer = await synthesizeSpeech(cleaned);
+        if (voiceBuffer) {
+          await ctx.replyWithVoice(new InputFile(voiceBuffer, 'centinela_respuesta.mp3'));
+        }
+      }
+    } catch (error: any) {
+      console.error('❌ Error al procesar nota de voz:', error);
+      await ctx.reply(`⚠️ Error al procesar audio: ${error?.message || 'Error desconocido'}`);
+    }
+  });
+
+  // 5. Receptor de FOTOS — Análisis visual con OpenRouter
+  bot.on('message:photo', async (ctx) => {
+    const userId = ctx.from.id.toString();
+
+    if (isBotPaused) {
+      await ctx.reply('⏸️ Centinela está pausado actualmente. Envía /resume para reanudar el procesamiento automático.');
+      return;
+    }
+
+    try {
+      await ctx.replyWithChatAction('typing');
+
+      // Telegram envía fotos como array de tamaños; tomamos el de mayor resolución
+      const photo = ctx.message.photo[ctx.message.photo.length - 1];
+      const file = await ctx.getFile();
+      if (!file.file_path) {
+        await ctx.reply('⚠️ No fue posible acceder a la foto.');
+        return;
+      }
+
+      const fileUrl = `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const tempDir = path.join(os.tmpdir(), 'centinela_images');
+      if (!fs.existsSync(tempDir)) {
+        fs.mkdirSync(tempDir, { recursive: true });
+      }
+
+      const tempFilePath = path.join(tempDir, `${photo.file_id}.jpg`);
+
+      // Descargar la foto
+      await downloadTelegramFile(fileUrl, tempFilePath);
+
+      // Convertir a base64 para el modelo
+      const base64Image = await imageToBase64(tempFilePath);
+
+      // Prompt de análisis visual
+      const prompt = 'Analiza esta imagen y describe: qué objetos, personas, acciones, texto y entorno aparecen. Sé conciso pero completo en español.';
+
+      // Enviar al modelo OpenRouter
+      await ctx.reply('🔍 Analizando imagen con OpenRouter... (puede tardar unos segundos)');
+
+      const analysis = await analyzeImageWithOpenRouter(base64Image, prompt);
+
+      // Limpiar archivo temporal
+      try {
+        fs.unlinkSync(tempFilePath);
+      } catch (_) {}
+
+      // Mostrar resultado
+      if (analysis.startsWith('⚠️') || analysis.startsWith('❌')) {
+        await ctx.reply(analysis);
+      } else {
+        const cleaned = cleanFormatting(analysis);
+        await ctx.reply(`📸 Análisis de la imagen:${cleaned.length > 0 ? `\n${cleaned}` : ''}`);
+      }
+    } catch (error: any) {
+      console.error('❌ Error al procesar foto:', error);
+      await ctx.reply(`⚠️ Error al procesar la foto: ${error?.message || 'Error desconocido'}`);
+    }
+  });
+
+  // 6. Receptor de VIDEOS — Análisis visual con OpenRouter
+  bot.on('message:video', async (ctx) => {
+    const userId = ctx.from.id.toString();
+
+    if (isBotPaused) {
+      await ctx.reply('⏸️ Centinela está pausado actualmente. Envía /resume para reanudar el procesamiento automático.');
+      return;
+    }
+
+    try {
+      await ctx.replyWithChatAction('typing');
+
+      const video = ctx.message.video;
+      const file = await ctx.getFile();
+      if (!file.file_path) {
+        await ctx.reply('⚠️ No fue posible acceder al video.');
+        return;
+      }
+
+      const fileUrl = `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const tempDir = path.join(os.tmpdir(), 'centinela_videos');
+      if (!fs.existsSync(tempDir)) {
+        fs.mkdirSync(tempDir, { recursive: true });
+      }
+
+      const tempFilePath = path.join(tempDir, `${video.file_id}.mp4`);
+
+      // Descargar el video
+      await downloadTelegramFile(fileUrl, tempFilePath);
+
+      // Analizar video con OpenRouter
+      await ctx.reply('🔍 Analizando video con OpenRouter... (puede tardar unos segundos)');
+
+      const analysis = await analyzeVideoWithOpenRouter(tempFilePath);
+
+      // Limpiar archivo temporal
+      try {
+        fs.unlinkSync(tempFilePath);
+      } catch (_) {}
+
+      // Mostrar resultado
+      if (analysis.startsWith('⚠️') || analysis.startsWith('❌')) {
+        await ctx.reply(analysis);
+      } else {
+        const cleaned = cleanFormatting(analysis);
+        await ctx.reply(`📹 Análisis del video:${cleaned.length > 0 ? `\n${cleaned}` : ''}`);
+      }
+    } catch (error: any) {
+      console.error('❌ Error al procesar video:', error);
+      await ctx.reply(`⚠️ Error al procesar el video: ${error?.message || 'Error desconocido'}`);
+    }
+  });
+
+  // Manejo global de errores en grammY
+  bot.catch((err) => {
+    console.error('❌ Error no capturado en Telegram Bot:', err.error);
+  });
+
+  return bot;
+}

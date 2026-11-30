@@ -1,0 +1,32 @@
+# Dependencias
+node_modules/
+dist/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Variables de entorno y credenciales sensibles
+.env
+.env.local
+serviceAccountKey.json
+*.pem
+*.key
+
+# Archivos de audio y temporales
+temp/
+data/
+*.ogg
+*.mp3
+*.wav
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Artefactos locales de Supabase CLI
+supabase/.temp/
+
+# Logs de ejecución local
+*.log

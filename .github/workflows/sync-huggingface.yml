@@ -1,0 +1,37 @@
+name: Sync to Hugging Face Spaces
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  sync-to-hub:
+    name: Sincronizar con Hugging Face Space
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+
+      - name: Verificar configuración del Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ secrets.HF_SPACE }}
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE" ]; then
+            echo "::warning::Faltan los secretos HF_TOKEN y/o HF_SPACE: este run NO publica el Space."
+            echo "Configúralos en Settings > Secrets and variables > Actions."
+          else
+            echo "Space destino: $HF_SPACE"
+          fi
+
+      - name: Publicar en Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ secrets.HF_SPACE }}
+        if: env.HF_TOKEN != '' && env.HF_SPACE != ''
+        run: |
+          git push --force https://user:$HF_TOKEN@huggingface.co/spaces/$HF_SPACE main

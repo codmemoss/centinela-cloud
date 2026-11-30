@@ -1,0 +1,54 @@
+# Latido externo para mantener despierto el servicio gratuito de Render.
+#
+# Los servicios free de Render se suspenden tras ~15 minutos sin tráfico HTTP
+# entrante, y el bot de Telegram usa long polling (tráfico saliente), así que sin
+# este latido se dormiría y dejaría de responder.
+#
+# Configuración:
+#   - Opcional: añade el secreto RENDER_URL con la URL del servicio
+#     (por defecto se usa https://centinela-asistente.onrender.com).
+#   - El cron de GitHub Actions puede retrasarse unos minutos en horas punta;
+#     por eso se ejecuta cada 5 minutos y no cada 15.
+#   - GitHub desactiva los flujos programados tras 60 días sin actividad en el
+#     repositorio: basta con un commit o ejecutarlo a mano para reactivarlo.
+#
+# Presupuesto: mantener el servicio despierto 24/7 consume como máximo 744 h de
+# las 750 h gratuitas al mes (mes de 31 días). Cabe, pero no deja espacio para un
+# segundo servicio free. Este flujo es gratis porque el repositorio es público.
+
+name: Latido de Render
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: latido-render
+  cancel-in-progress: false
+
+jobs:
+  latido:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Despertar y comprobar /health
+        env:
+          BASE_URL: ${{ secrets.RENDER_URL || 'https://centinela-asistente.onrender.com' }}
+        run: |
+          set -u
+          url="${BASE_URL%/}/health"
+          echo "Consultando $url"
+          # El primer intento puede tardar ~50 s si el servicio estaba dormido.
+          code=$(curl -sS -o cuerpo.json -w '%{http_code}' --max-time 90 "$url" || echo 000)
+          if [ "$code" != "200" ]; then
+            echo "Primer intento: HTTP $code. Reintentando en 20 s..."
+            sleep 20
+            code=$(curl -sS -o cuerpo.json -w '%{http_code}' --max-time 90 "$url" || echo 000)
+          fi
+          echo "HTTP $code"
+          cat cuerpo.json 2>/dev/null || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::warning::El servicio no respondió 200 (HTTP $code). Revisa el panel de Render."
+          fi

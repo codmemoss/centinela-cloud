@@ -1,0 +1,43 @@
+{
+  "name": "centinela-asistente",
+  "version": "1.0.0",
+  "description": "Agente autónomo de inteligencia artificial $0.00 USD en la nube con Telegram, STT Groq Whisper, TTS ElevenLabs, Gemini Free Tier y memoria persistente.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "check": "tsx scripts/check.ts",
+    "migrate": "node run-migration.js"
+  },
+  "keywords": [
+    "ai-agent",
+    "telegram-bot",
+    "gemini",
+    "groq",
+    "whisper",
+    "elevenlabs",
+    "autonomous-agent",
+    "mcp"
+  ],
+  "author": "Centinela Team",
+  "license": "MIT",
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@supabase/supabase-js": "^2.49.1",
+    "dotenv": "^16.4.7",
+    "elevenlabs": "^1.50.6",
+    "grammy": "^1.35.0",
+    "groq-sdk": "^0.15.0",
+    "pg": "^8.23.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

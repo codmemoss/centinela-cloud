@@ -1,0 +1,46 @@
+# Centinela — Blueprint de Render (plan gratuito, coste garantizado $0.00)
+#
+# Reglas para que nunca se cobre nada:
+#   1. plan: free y UNA sola instancia (el plan free no permite escalar).
+#   2. No añadir método de pago a la cuenta: sin tarjeta, Render no puede facturar;
+#      al agotar un límite suspende el servicio hasta el mes siguiente.
+#   3. Render nunca cambia de plan solo: cualquier cambio es un clic manual.
+#   4. Presupuesto de horas: 750 h/mes por workspace. Un servicio despierto 24/7
+#      consume como máximo 744 h (mes de 31 días), así que entra por 6 h de margen.
+#      No crear un segundo servicio free: entre dos se agotarían las horas.
+#
+# Los secretos marcados sync: false se rellenan en el panel o con scripts/render-setup.ps1.
+
+services:
+  - type: web
+    name: centinela-asistente
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_PROVIDER
+        value: supabase
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_TELEGRAM_USER_ID
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: DEFAULT_MODEL
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GITHUB_PERSONAL_ACCESS_TOKEN
+        sync: false
+      - key: SUPABASE_MCP_TOKEN
+        sync: false
