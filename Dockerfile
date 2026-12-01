@@ -23,9 +23,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=7860
 
-# Instalar solo dependencias de producción
+# Instalar solo dependencias de producción y el servidor MCP Filesystem global
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci --only=production && npm install -g @modelcontextprotocol/server-filesystem
 
 # Copiar compilado desde builder, certificados TLS y configuración MCP
 COPY --from=builder /app/dist ./dist
