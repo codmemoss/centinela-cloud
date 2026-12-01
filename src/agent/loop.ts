@@ -38,7 +38,10 @@ function getGeminiClient(): GoogleGenAI {
     if (!config.GEMINI_API_KEY) {
       throw new Error('GEMINI_API_KEY no está configurada.');
     }
-    aiClient = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
+    aiClient = new GoogleGenAI({
+      apiKey: config.GEMINI_API_KEY,
+      httpOptions: { apiVersion: 'v1beta' },
+    });
   }
   return aiClient;
 }
