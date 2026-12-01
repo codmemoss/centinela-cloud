@@ -58,12 +58,72 @@ function toChatMessages(history: HistoryMessage[], userPrompt: string): ChatMess
   ];
 }
 
-async function replyWithGemini(history: HistoryMessage[], userPrompt: string): Promise<string> {
-  const contents = history.map((m) => ({
+/** Limpia y normaliza JSON Schema con lista blanca estricta para Gemini functionDeclarations. */
+function sanitizeSchemaForGemini(schema: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
+
+  const union = (schema.anyOf ?? schema.oneOf) as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(union) && union.length > 0) {
+    const nonNull = union.find((u) => u && u.type !== 'null') ?? union[0];
+    return sanitizeSchemaForGemini(nonNull);
+  }
+
+  const clean: Record<string, unknown> = {};
+  if (Array.isArray(schema.type)) {
+    clean.type = schema.type.find((t) => t !== 'null') ?? 'string';
+  } else if (typeof schema.type === 'string') {
+    clean.type = schema.type;
+  }
+
+  if (typeof schema.description === 'string') {
+    clean.description = schema.description;
+  }
+  if (Array.isArray(schema.enum)) {
+    clean.enum = schema.enum;
+  }
+  if (Array.isArray(schema.required)) {
+    clean.required = schema.required;
+  }
+
+  if (schema.properties && typeof schema.properties === 'object') {
+    const props: Record<string, unknown> = {};
+    for (const [pk, pv] of Object.entries(schema.properties as Record<string, unknown>)) {
+      if (pv && typeof pv === 'object') {
+        props[pk] = sanitizeSchemaForGemini(pv as Record<string, unknown>);
+      }
+    }
+    clean.properties = props;
+    if (Array.isArray(clean.required)) {
+      clean.required = (clean.required as string[]).filter((r) => r in props);
+    }
+  }
+
+  if (schema.items && typeof schema.items === 'object') {
+    clean.items = sanitizeSchemaForGemini(schema.items as Record<string, unknown>);
+  }
+
+  if (!clean.type) clean.type = clean.properties ? 'object' : 'string';
+  if (clean.type === 'array' && !clean.items) clean.items = { type: 'string' };
+  return clean;
+}
+
+async function replyWithGemini(
+  userId: string,
+  history: HistoryMessage[],
+  userPrompt: string,
+  tools: ToolSchema[] = [],
+): Promise<string> {
+  const baseContents: any[] = history.map((m) => ({
     role: m.role === 'model' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
-  contents.push({ role: 'user', parts: [{ text: userPrompt }] });
+  baseContents.push({ role: 'user', parts: [{ text: userPrompt }] });
+
+  const functionDeclarations = tools.map((t) => ({
+    name: t.function.name,
+    description: t.function.description.slice(0, 512),
+    parameters: sanitizeSchemaForGemini(t.function.parameters as Record<string, unknown> | undefined),
+  }));
 
   const candidates = [
     config.GEMINI_MODEL,
@@ -76,13 +136,52 @@ async function replyWithGemini(history: HistoryMessage[], userPrompt: string): P
   let lastErr: unknown = null;
   for (const model of candidates) {
     try {
-      const response = await getGeminiClient().models.generateContent({
-        model,
-        contents,
-        config: { systemInstruction: `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`, temperature: 0.7 },
-      });
-      const text = response.text?.trim();
-      if (text) return text;
+      const contents = [...baseContents];
+      for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+        const response = await getGeminiClient().models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`,
+            temperature: 0.7,
+            ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
+          },
+        });
+
+        const calls = response.functionCalls;
+        if (!calls || calls.length === 0) {
+          const text = response.text?.trim();
+          if (text) return text;
+          break;
+        }
+
+        const modelContent = response.candidates?.[0]?.content;
+        if (modelContent) {
+          contents.push(modelContent);
+        }
+
+        const responseParts: any[] = [];
+        for (const call of calls) {
+          const name = call.name || '';
+          const args = (call.args ?? {}) as Record<string, unknown>;
+          console.log(`[Gemini Tool] → ${name} ${JSON.stringify(args).slice(0, 200)}`);
+
+          const localTool = LOCAL_TOOL_MAP.get(name);
+          const output = localTool
+            ? await localTool.execute(args, { userId })
+            : await mcpManager.callTool(name, args);
+          const trimmed = output.length > MAX_TOOL_OUTPUT ? `${output.slice(0, MAX_TOOL_OUTPUT)}\n…(truncado)` : output;
+
+          console.log(`[Gemini Tool] ← ${name}: ${trimmed.slice(0, 160)}`);
+          responseParts.push({
+            functionResponse: {
+              name,
+              response: { output: trimmed },
+            },
+          });
+        }
+        contents.push({ role: 'user', parts: responseParts });
+      }
     } catch (err) {
       lastErr = err;
       console.warn(`[Gemini] Fallo con ${model}:`, err instanceof Error ? err.message.slice(0, 150) : err);
@@ -207,10 +306,10 @@ export async function runAgenticLoop(userId: string, userPrompt: string): Promis
       }
     }
 
-    // 3. Segundo respaldo gratuito ($0.00): Google Gemini API directa
+    // 3. Segundo respaldo gratuito ($0.00): Google Gemini API directa (con herramientas completas)
     if (!responseText && config.GEMINI_API_KEY) {
       try {
-        responseText = await replyWithGemini(history, userPrompt);
+        responseText = await replyWithGemini(userId, history, userPrompt, tools);
       } catch (err) {
         lastErr = err;
         console.warn('[Failover] Gemini falló:', err instanceof Error ? err.message : err);
