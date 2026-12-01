@@ -1,4 +1,5 @@
 import { Bot, Context, InputFile } from 'grammy';
+import { GoogleGenAI } from '@google/genai';
 import { config } from '../config/env.js';
 import { whitelistMiddleware } from './middlewares/whitelist.js';
 import { runAgenticLoop } from '../agent/loop.js';
@@ -106,7 +107,24 @@ async function analyzeImageWithOpenRouter(
 
     if (!response.ok) {
       const errorText = await response.text().catch(() => 'sin detalle');
-      console.error('❌ Error OpenRouter al analizar imagen:', response.status, errorText);
+      console.warn('⚠️ OpenRouter visión falló, intentando Gemini Visión:', response.status, errorText.slice(0, 150));
+      if (config.GEMINI_API_KEY) {
+        const ai = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY, httpOptions: { apiVersion: 'v1beta' } });
+        const gemRes = await ai.models.generateContent({
+          model: config.GEMINI_MODEL || 'gemini-3-flash-preview',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: prompt },
+                { inlineData: { mimeType: 'image/jpeg', data: base64Image } },
+              ],
+            },
+          ],
+        });
+        const gemText = gemRes.text?.trim();
+        if (gemText) return gemText;
+      }
       return `⚠️ Error al analizar imagen (HTTP ${response.status}).`;
     }
 
@@ -412,6 +430,19 @@ export function createTelegramBot(): Bot<Context> {
       }
 
       const fileUrl = `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const memory = getMemoryStore();
+      await memory.setMemory(userId, 'system:lastPhotoUrl', fileUrl);
+
+      const caption = ctx.message.caption?.trim();
+      if (caption) {
+        const response = await runAgenticLoop(
+          userId,
+          `[El usuario envió una foto por Telegram con esta instrucción]: ${caption}`,
+        );
+        await ctx.reply(cleanFormatting(response));
+        return;
+      }
+
       const tempDir = path.join(os.tmpdir(), 'centinela_images');
       if (!fs.existsSync(tempDir)) {
         fs.mkdirSync(tempDir, { recursive: true });
