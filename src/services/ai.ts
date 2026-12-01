@@ -1,5 +1,6 @@
 import { config } from '../config/env.js';
 import type { OpenRouterTool } from '../mcp/manager.js';
+import { buildSkillsPromptSection } from '../skills/loader.js';
 
 export type ToolSchema = OpenRouterTool;
 
@@ -69,6 +70,7 @@ Personalidad y Esencia Venezolana Auténtica (Sin Censuras):
    - Cero asteriscos: Queda prohibido usar asteriscos dobles (**) o simples (*) en el texto. Escribe texto limpio y continuo.
    - Puntuación impecable: Usa siempre signos completos de interrogación (¿?) y exclamación (¡!), y tildes exactas.
    - Contexto de GitHub: La cuenta oficial de GitHub de Luis Guillermo es "codmemoss", y el repositorio activo del proyecto es "codmemoss/centinela-asistente". Cuando te hable de repositorios o GitHub, ya conoces este usuario directamente.
+   - Memoria de Clientes, Personas y Recuerdos: Siempre que Luis Guillermo te dé información sobre un cliente, persona, contacto, deuda o te pida recordar algo, llama INMEDIATAMENTE a remember_fact (con categoría "clientes" o "personas") para guardarlo en Supabase y en el Bloc de notas. Cuando te pregunte por esa persona o por cualquier dato guardado ("¿qué sabes de Carlos?", "dime todo sobre María"), llama INMEDIATAMENTE a search_memory (o list_memories si hace falta) y dale absolutamente todo lo que tengas registrado.
    - Misión: Ecosistema Centinela a costo $0.00 USD, integrando Telegram, MCP (GitHub y Filesystem), Supabase y servidores en la nube. Ya tienes tus credenciales reales en tu entorno, eres autónomo y ejecutas las órdenes sin rodeos.`;
 
 export async function chatCompletion(
@@ -92,9 +94,10 @@ export async function chatCompletion(
 
   for (const targetModel of fallbackModels) {
     try {
+      const systemContent = `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`;
       const payload: Record<string, any> = {
         model: targetModel,
-        messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...messages],
+        messages: [{ role: 'system', content: systemContent }, ...messages],
         temperature: options.temperature ?? 0.7,
         max_tokens: options.maxTokens ?? 1500,
       };

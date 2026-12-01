@@ -1,4 +1,4 @@
-import { ChatMessage, IMemoryStore } from './types.js';
+import { ChatMessage, IMemoryStore, MemoryEntry } from './types.js';
 import { config, supabaseKey } from '../config/env.js';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import fs from 'fs';
@@ -235,6 +235,37 @@ export class PersistentFileStore implements IMemoryStore {
     this.kvStore.set(compositeKey, value);
     this.persist();
   }
+
+  private normalizeText(text: string): string {
+    return text
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+  }
+
+  async listMemories(userId: string): Promise<MemoryEntry[]> {
+    const prefix = `${userId}:`;
+    const entries: MemoryEntry[] = [];
+    for (const [k, v] of this.kvStore.entries()) {
+      if (k.startsWith(prefix)) {
+        entries.push({ key: k.slice(prefix.length), value: v });
+      }
+    }
+    return entries;
+  }
+
+  async searchMemory(userId: string, query: string): Promise<MemoryEntry[]> {
+    const tokens = this.normalizeText(query)
+      .split(/\s+/)
+      .filter((t) => t.length > 0);
+    const all = await this.listMemories(userId);
+    if (tokens.length === 0) return all;
+
+    return all.filter((entry) => {
+      const haystack = this.normalizeText(`${entry.key} ${entry.value}`);
+      return tokens.every((tok) => haystack.includes(tok));
+    });
+  }
 }
 
 /**
@@ -362,6 +393,43 @@ export class SupabaseMemoryStore implements IMemoryStore {
     } catch (err) {
       console.warn('[Supabase] Excepción al guardar dato clave:', err);
     }
+  }
+
+  async listMemories(userId: string): Promise<MemoryEntry[]> {
+    if (!this.client) return this.fallbackStore.listMemories(userId);
+    try {
+      const { data, error } = await this.client
+        .from('centinela_memory')
+        .select('key, value')
+        .eq('user_id', userId)
+        .order('updated_at', { ascending: false });
+      if (!error && data) {
+        return data.map((r: any) => ({ key: r.key, value: r.value }));
+      }
+    } catch (err) {
+      console.warn('[Supabase] Error al listar memoria:', err);
+    }
+    return this.fallbackStore.listMemories(userId);
+  }
+
+  async searchMemory(userId: string, query: string): Promise<MemoryEntry[]> {
+    const all = await this.listMemories(userId);
+    const normalize = (s: string) =>
+      s
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+    const tokens = normalize(query)
+      .split(/\s+/)
+      .filter((t) => t.length > 0);
+    if (tokens.length === 0) return all;
+
+    const remoteMatches = all.filter((entry) => {
+      const haystack = normalize(`${entry.key} ${entry.value}`);
+      return tokens.every((tok) => haystack.includes(tok));
+    });
+    if (remoteMatches.length > 0) return remoteMatches;
+    return this.fallbackStore.searchMemory(userId, query);
   }
 }
 

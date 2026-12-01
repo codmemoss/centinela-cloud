@@ -10,6 +10,20 @@ import {
   SYSTEM_PROMPT,
 } from '../services/ai.js';
 import { mcpManager } from '../mcp/manager.js';
+import { memoryTools } from '../tools/memory_tools.js';
+import { skillTools } from '../tools/skill_tools.js';
+import type { ToolDefinition } from '../tools/types.js';
+
+const LOCAL_TOOLS: ToolDefinition[] = [...memoryTools, ...skillTools];
+const LOCAL_TOOL_MAP = new Map<string, ToolDefinition>(LOCAL_TOOLS.map((t) => [t.name, t]));
+const LOCAL_TOOL_SCHEMAS: ToolSchema[] = LOCAL_TOOLS.map((t) => ({
+  type: 'function',
+  function: {
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters,
+  },
+}));
 
 let aiClient: GoogleGenAI | null = null;
 
@@ -65,8 +79,9 @@ function parseArguments(raw: string | undefined): Record<string, unknown> {
   }
 }
 
-/** Bucle agéntico real: razona, ejecuta herramientas MCP y vuelve a razonar con el resultado. */
+/** Bucle agéntico real: razona, ejecuta herramientas internas/MCP y vuelve a razonar con el resultado. */
 async function replyWithTools(
+  userId: string,
   history: HistoryMessage[],
   userPrompt: string,
   tools: ToolSchema[],
@@ -96,12 +111,15 @@ async function replyWithTools(
 
     for (const call of message.tool_calls) {
       const args = parseArguments(call.function.arguments);
-      console.log(`[MCP] → ${call.function.name} ${JSON.stringify(args).slice(0, 200)}`);
+      console.log(`[Tool] → ${call.function.name} ${JSON.stringify(args).slice(0, 200)}`);
 
-      const output = await mcpManager.callTool(call.function.name, args);
+      const localTool = LOCAL_TOOL_MAP.get(call.function.name);
+      const output = localTool
+        ? await localTool.execute(args, { userId })
+        : await mcpManager.callTool(call.function.name, args);
       const trimmed = output.length > MAX_TOOL_OUTPUT ? `${output.slice(0, MAX_TOOL_OUTPUT)}\n…(truncado)` : output;
 
-      console.log(`[MCP] ← ${call.function.name}: ${trimmed.slice(0, 160)}`);
+      console.log(`[Tool] ← ${call.function.name}: ${trimmed.slice(0, 160)}`);
       messages.push({ role: 'tool', tool_call_id: call.id, content: trimmed });
     }
   }
@@ -131,15 +149,16 @@ export async function runAgenticLoop(userId: string, userPrompt: string): Promis
 
     let tools: ToolSchema[] = [];
     if (config.OPENROUTER_API_KEY) {
-      tools = await mcpManager.getOpenRouterTools().catch((error: unknown) => {
+      const mcpTools = await mcpManager.getOpenRouterTools().catch((error: unknown) => {
         console.error('[MCP] No se pudieron cargar herramientas:', error);
         return [];
       });
+      tools = [...LOCAL_TOOL_SCHEMAS, ...mcpTools];
     }
 
     let responseText: string;
     if (tools.length > 0) {
-      responseText = await replyWithTools(history, userPrompt, tools);
+      responseText = await replyWithTools(userId, history, userPrompt, tools);
     } else if (config.GEMINI_API_KEY) {
       responseText = await replyWithGemini(history, userPrompt);
     } else {

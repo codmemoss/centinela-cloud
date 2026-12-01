@@ -27,10 +27,11 @@ ENV PORT=7860
 COPY package*.json ./
 RUN npm ci --only=production && npm install -g @modelcontextprotocol/server-filesystem
 
-# Copiar compilado desde builder, certificados TLS y configuración MCP
+# Copiar compilado desde builder, certificados TLS, configuración MCP y skills
 COPY --from=builder /app/dist ./dist
 COPY certs/ ./certs/
 COPY mcp.json ./mcp.json
+COPY skills/ ./skills/
 
 # Crear directorio de persistencia y asignar propiedad al usuario no privilegiado node
 RUN mkdir -p /app/data && chown -R node:node /app /app/certs
