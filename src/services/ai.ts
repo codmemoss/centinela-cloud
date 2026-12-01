@@ -175,3 +175,65 @@ export async function generateCompletion(
     usage: result.usage,
   };
 }
+
+const GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions';
+
+/** Respaldo gratuito de inferencia con Groq LLM (Llama 3.3 70B) compatible con tools. */
+export async function groqChatCompletion(
+  messages: AnyMessage[],
+  options: { model?: string; temperature?: number; maxTokens?: number; tools?: ToolSchema[] } = {},
+): Promise<{ message: AssistantMessage; usage?: unknown; model: string }> {
+  if (!config.GROQ_API_KEY) {
+    throw new Error('GROQ_API_KEY no está configurada en .env');
+  }
+
+  const targetModel = options.model ?? 'llama-3.3-70b-versatile';
+  const systemContent = `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`;
+  const payload: Record<string, any> = {
+    model: targetModel,
+    messages: [{ role: 'system', content: systemContent }, ...messages],
+    temperature: options.temperature ?? 0.7,
+    max_tokens: options.maxTokens ?? 1500,
+  };
+
+  if (options.tools && options.tools.length > 0) {
+    payload.tools = options.tools;
+  }
+
+  const response = await fetch(GROQ_CHAT_URL, {
+    method: 'POST',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    headers: {
+      Authorization: `Bearer ${config.GROQ_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => 'sin detalle');
+    throw new Error(`Groq HTTP ${response.status}: ${detail.slice(0, 300)}`);
+  }
+
+  const data = (await response.json()) as {
+    model?: string;
+    usage?: unknown;
+    choices?: Array<{
+      message?: {
+        content?: string | null;
+        tool_calls?: ToolCall[];
+      };
+    }>;
+  };
+
+  const choice = data.choices?.[0]?.message;
+  return {
+    message: {
+      role: 'assistant',
+      content: choice?.content?.trim() || null,
+      tool_calls: choice?.tool_calls,
+    },
+    model: data.model ?? targetModel,
+    usage: data.usage,
+  };
+}

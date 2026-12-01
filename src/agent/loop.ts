@@ -3,12 +3,14 @@ import { config } from '../config/env.js';
 import { getMemoryStore } from '../memory/memory.js';
 import {
   chatCompletion,
+  groqChatCompletion,
   generateCompletion,
   AnyMessage,
   ChatMessage,
   ToolSchema,
   SYSTEM_PROMPT,
 } from '../services/ai.js';
+import { buildSkillsPromptSection } from '../skills/loader.js';
 import { mcpManager } from '../mcp/manager.js';
 import { memoryTools } from '../tools/memory_tools.js';
 import { skillTools } from '../tools/skill_tools.js';
@@ -63,7 +65,7 @@ async function replyWithGemini(history: HistoryMessage[], userPrompt: string): P
   const response = await getGeminiClient().models.generateContent({
     model: config.GEMINI_MODEL,
     contents,
-    config: { systemInstruction: SYSTEM_PROMPT, temperature: 0.7 },
+    config: { systemInstruction: `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`, temperature: 0.7 },
   });
 
   return response.text?.trim() || 'No se obtuvo una respuesta válida del modelo.';
@@ -86,11 +88,13 @@ async function replyWithTools(
   history: HistoryMessage[],
   userPrompt: string,
   tools: ToolSchema[],
+  provider: 'openrouter' | 'groq' = 'openrouter',
 ): Promise<string> {
   const messages: AnyMessage[] = toChatMessages(history, userPrompt);
+  const caller = provider === 'groq' ? groqChatCompletion : chatCompletion;
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
-    const { message } = await chatCompletion(messages, { tools });
+    const { message } = await caller(messages, { tools });
 
     if (!message.tool_calls || message.tool_calls.length === 0) {
       const content = message.content?.trim();
@@ -149,7 +153,7 @@ export async function runAgenticLoop(userId: string, userPrompt: string): Promis
     const history = await memory.getHistory(userId, 10);
 
     let tools: ToolSchema[] = [];
-    if (config.OPENROUTER_API_KEY) {
+    if (config.OPENROUTER_API_KEY || config.GROQ_API_KEY) {
       const mcpTools = await mcpManager.getOpenRouterTools().catch((error: unknown) => {
         console.error('[MCP] No se pudieron cargar herramientas:', error);
         return [];
@@ -157,14 +161,47 @@ export async function runAgenticLoop(userId: string, userPrompt: string): Promis
       tools = [...LOCAL_TOOL_SCHEMAS, ...mcpTools];
     }
 
-    let responseText: string;
-    if (tools.length > 0) {
-      responseText = await replyWithTools(userId, history, userPrompt, tools);
-    } else if (config.GEMINI_API_KEY) {
-      responseText = await replyWithGemini(history, userPrompt);
-    } else {
-      const result = await generateCompletion(toChatMessages(history, userPrompt));
-      responseText = result.content;
+    let responseText = '';
+    let lastErr: unknown = null;
+
+    // 1. Proveedor principal: OpenRouter (:free)
+    if (config.OPENROUTER_API_KEY) {
+      try {
+        responseText = tools.length > 0
+          ? await replyWithTools(userId, history, userPrompt, tools, 'openrouter')
+          : (await generateCompletion(toChatMessages(history, userPrompt))).content;
+      } catch (err) {
+        lastErr = err;
+        console.warn('[Failover] OpenRouter falló o alcanzó su límite diario, intentando respaldo gratuito...', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // 2. Primer respaldo gratuito ($0.00): Groq Free Tier (conserva todas las herramientas)
+    if (!responseText && config.GROQ_API_KEY) {
+      try {
+        responseText = await replyWithTools(userId, history, userPrompt, tools, 'groq');
+      } catch (err) {
+        lastErr = err;
+        console.warn('[Failover] Groq falló, intentando Gemini Free Tier...', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // 3. Segundo respaldo gratuito ($0.00): Google Gemini API directa
+    if (!responseText && config.GEMINI_API_KEY) {
+      try {
+        responseText = await replyWithGemini(history, userPrompt);
+      } catch (err) {
+        lastErr = err;
+        console.warn('[Failover] Gemini falló:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    if (!responseText) {
+      const errMsg = lastErr instanceof Error ? lastErr.message : 'Sin proveedores disponibles';
+      if (errMsg.includes('429') && !config.GROQ_API_KEY && !config.GEMINI_API_KEY) {
+        return '⚠️ Mi pana, OpenRouter llegó a su límite gratuito de 50 mensajes por hoy y aún no tienes cargada una clave de respaldo (GEMINI_API_KEY o GROQ_API_KEY). Pásame una clave gratuita de Google AI Studio o Groq para seguir activo de una vez.';
+      }
+      throw lastErr instanceof Error ? lastErr : new Error(errMsg);
     }
 
     // Limpiar asteriscos y formateos residuales antes de persistir y enviar
