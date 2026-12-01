@@ -62,13 +62,31 @@ async function replyWithGemini(history: HistoryMessage[], userPrompt: string): P
   }));
   contents.push({ role: 'user', parts: [{ text: userPrompt }] });
 
-  const response = await getGeminiClient().models.generateContent({
-    model: config.GEMINI_MODEL,
-    contents,
-    config: { systemInstruction: `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`, temperature: 0.7 },
-  });
+  const candidates = [
+    config.GEMINI_MODEL,
+    'gemini-3-flash-preview',
+    'gemini-flash-latest',
+    'gemini-2.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ].filter((m, i, arr) => Boolean(m) && arr.indexOf(m) === i);
 
-  return response.text?.trim() || 'No se obtuvo una respuesta válida del modelo.';
+  let lastErr: unknown = null;
+  for (const model of candidates) {
+    try {
+      const response = await getGeminiClient().models.generateContent({
+        model,
+        contents,
+        config: { systemInstruction: `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`, temperature: 0.7 },
+      });
+      const text = response.text?.trim();
+      if (text) return text;
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[Gemini] Fallo con ${model}:`, err instanceof Error ? err.message.slice(0, 150) : err);
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('No se obtuvo respuesta válida de Gemini.');
 }
 
 function parseArguments(raw: string | undefined): Record<string, unknown> {

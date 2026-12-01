@@ -15,7 +15,7 @@ const envSchema = z.object({
   OPENROUTER_API_KEY: z.string().optional(),
   DEFAULT_MODEL: z.string().default('google/gemini-2.5-flash'),
   GEMINI_API_KEY: z.string().optional(),
-  GEMINI_MODEL: z.string().default('gemini-2.5-flash'),
+  GEMINI_MODEL: z.string().default('gemini-3-flash-preview'),
 
   // Groq Whisper API (STT)
   GROQ_API_KEY: z.string().optional(),
@@ -68,7 +68,7 @@ export const config: Config = result.success
       OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
       DEFAULT_MODEL: process.env.DEFAULT_MODEL || 'google/gemini-2.5-flash',
       GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-      GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+      GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-3-flash-preview',
       GROQ_API_KEY: process.env.GROQ_API_KEY,
       GROQ_MODEL: process.env.GROQ_MODEL || 'whisper-large-v3',
       ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
