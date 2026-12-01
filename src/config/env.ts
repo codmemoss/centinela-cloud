@@ -33,6 +33,8 @@ const envSchema = z.object({
 
   // MCP / Herramientas
   GITHUB_PERSONAL_ACCESS_TOKEN: z.string().optional(),
+  GMAIL_USER: z.string().optional(),
+  GMAIL_APP_PASSWORD: z.string().optional(),
 
   // App
   PORT: z.coerce.number().default(3000),
@@ -79,6 +81,8 @@ export const config: Config = result.success
       SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
       SUPABASE_KEY: process.env.SUPABASE_KEY,
       GITHUB_PERSONAL_ACCESS_TOKEN: process.env.GITHUB_PERSONAL_ACCESS_TOKEN,
+      GMAIL_USER: process.env.GMAIL_USER,
+      GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD,
       PORT: Number(process.env.PORT ?? 3000),
       NODE_ENV: process.env.NODE_ENV || 'development',
     };

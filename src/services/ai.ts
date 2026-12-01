@@ -73,6 +73,7 @@ Personalidad y Esencia Venezolana Auténtica (Sin Censuras):
    - Memoria de Clientes, Personas y Recuerdos: Siempre que Luis Guillermo te dé información sobre un cliente, persona, contacto, deuda o te pida recordar algo, llama INMEDIATAMENTE a remember_fact (con categoría "clientes" o "personas") para guardarlo en Supabase y en el Bloc de notas. Cuando te pregunte por esa persona o por cualquier dato guardado ("¿qué sabes de Carlos?", "dime todo sobre María"), llama INMEDIATAMENTE a search_memory (o list_memories si hace falta) y dale absolutamente todo lo que tengas registrado.
    - Envío de mensajes a contactos de Telegram: Si Luis Guillermo te pide enviar un mensaje a un usuario o contacto de Telegram, usa send_telegram_message (por su ID numérico o buscando su nombre en memoria). Ten presente que por reglas de Telegram, el contacto debe haber abierto @Memorandubot y presionado /start al menos una vez.
    - Generación y edición de imágenes: Si Luis Guillermo te pide crear/dibujar/generar una imagen usa generate_image; si envía una foto o pide editar la última foto enviada usa edit_image. Ambos envían la imagen directo a su Telegram.
+   - Correo Gmail: Si Luis Guillermo pide revisar sus correos, buscar un correo o enviar un email, usa read_gmail, search_gmail o send_gmail.
    - Misión: Ecosistema Centinela a costo $0.00 USD, integrando Telegram, MCP (GitHub y Filesystem), Supabase y servidores en la nube. Ya tienes tus credenciales reales en tu entorno, eres autónomo y ejecutas las órdenes sin rodeos.`;
 
 export async function chatCompletion(

@@ -1,0 +1,211 @@
+import { ImapFlow } from 'imapflow';
+import nodemailer from 'nodemailer';
+import { ToolDefinition } from './types.js';
+import { config } from '../config/env.js';
+import { getMemoryStore } from '../memory/memory.js';
+
+function getGmailCredentials(): { user: string; pass: string } {
+  const user = config.GMAIL_USER?.trim();
+  const pass = config.GMAIL_APP_PASSWORD?.replace(/\s+/g, '').trim();
+  if (!user || !pass) {
+    throw new Error('GMAIL_USER o GMAIL_APP_PASSWORD no están configurados.');
+  }
+  return { user, pass };
+}
+
+function createImapClient(user: string, pass: string): ImapFlow {
+  return new ImapFlow({
+    host: 'imap.gmail.com',
+    port: 993,
+    secure: true,
+    auth: { user, pass },
+    logger: false,
+  });
+}
+
+function extractPlainPreview(rawSource: Buffer | undefined): string {
+  if (!rawSource) return '';
+  const text = rawSource.toString('utf8');
+  const bodyIdx = text.search(/\r?\n\r?\n/);
+  const body = bodyIdx >= 0 ? text.slice(bodyIdx + 2) : text;
+  const cleaned = body
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/=\r?\n/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.slice(0, 400);
+}
+
+export const gmailTools: ToolDefinition[] = [
+  {
+    name: 'read_gmail',
+    description:
+      'Lee los correos más recientes (o solo los no leídos) de la bandeja de entrada de Gmail de Luis Guillermo.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'number',
+          description: 'Cantidad máxima de correos a traer (por defecto 5, máximo 15).',
+        },
+        unreadOnly: {
+          type: 'boolean',
+          description: 'Si es true, devuelve solo correos no leídos.',
+        },
+      },
+    },
+    execute: async (args) => {
+      try {
+        const { user, pass } = getGmailCredentials();
+        const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
+        const client = createImapClient(user, pass);
+        await client.connect();
+
+        const lock = await client.getMailboxLock('INBOX');
+        try {
+          const criteria = args.unreadOnly ? { seen: false } : { all: true };
+          const uids = await client.search(criteria, { uid: true });
+          const recentUids = (uids || []).slice(-limit).reverse();
+
+          if (recentUids.length === 0) {
+            return args.unreadOnly
+              ? '📭 No tienes correos sin leer en tu bandeja de entrada.'
+              : '📭 La bandeja de entrada está vacía.';
+          }
+
+          const lines: string[] = [];
+          for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
+            const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
+            const subject = msg.envelope?.subject || '(sin asunto)';
+            const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
+            const preview = extractPlainPreview(msg.source);
+            lines.push(`- De: ${from} | Fecha: ${date} | Asunto: ${subject}\n  Extracto: ${preview}`);
+          }
+          return lines.reverse().join('\n\n');
+        } finally {
+          lock.release();
+          await client.logout();
+        }
+      } catch (err: any) {
+        return `❌ Error al leer Gmail: ${err.message}`;
+      }
+    },
+  },
+  {
+    name: 'search_gmail',
+    description: 'Busca correos en Gmail por remitente, asunto o palabra clave.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Texto, nombre, correo o palabra clave a buscar en Gmail.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Máximo de resultados (por defecto 5).',
+        },
+      },
+      required: ['query'],
+    },
+    execute: async (args) => {
+      try {
+        const { user, pass } = getGmailCredentials();
+        const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
+        const client = createImapClient(user, pass);
+        await client.connect();
+
+        const lock = await client.getMailboxLock('INBOX');
+        try {
+          const q = String(args.query || '').trim();
+          const uids = await client.search(
+            { or: [{ subject: q }, { from: q }, { body: q }] },
+            { uid: true },
+          );
+          const recentUids = (uids || []).slice(-limit).reverse();
+          if (recentUids.length === 0) {
+            return `ℹ️ No se encontraron correos que coincidan con "${q}".`;
+          }
+
+          const lines: string[] = [];
+          for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
+            const from = msg.envelope?.from?.[0]?.address || 'desconocido';
+            const subject = msg.envelope?.subject || '(sin asunto)';
+            const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
+            const preview = extractPlainPreview(msg.source);
+            lines.push(`- De: ${from} | Fecha: ${date} | Asunto: ${subject}\n  Extracto: ${preview}`);
+          }
+          return lines.reverse().join('\n\n');
+        } finally {
+          lock.release();
+          await client.logout();
+        }
+      } catch (err: any) {
+        return `❌ Error al buscar en Gmail: ${err.message}`;
+      }
+    },
+  },
+  {
+    name: 'send_gmail',
+    description:
+      'Envía un correo electrónico desde la cuenta Gmail de Luis Guillermo a una dirección de email (o buscando el email de un contacto guardado en memoria).',
+    parameters: {
+      type: 'object',
+      properties: {
+        to: {
+          type: 'string',
+          description: 'Dirección de correo destino o nombre del contacto guardado en memoria.',
+        },
+        subject: {
+          type: 'string',
+          description: 'Asunto del correo.',
+        },
+        body: {
+          type: 'string',
+          description: 'Contenido del correo en texto limpio.',
+        },
+      },
+      required: ['to', 'subject', 'body'],
+    },
+    execute: async (args, context) => {
+      try {
+        const { user, pass } = getGmailCredentials();
+        let targetEmail = String(args.to || '').trim();
+
+        if (!targetEmail.includes('@')) {
+          const memory = getMemoryStore();
+          const matches = await memory.searchMemory(context.userId, targetEmail);
+          let resolved: string | null = null;
+          for (const entry of matches) {
+            const m = entry.value.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+            if (m) {
+              resolved = m[0];
+              break;
+            }
+          }
+          if (!resolved) {
+            return `ℹ️ No encontré un correo electrónico guardado para "${args.to}". Pásame el email exacto o guárdalo primero en su ficha.`;
+          }
+          targetEmail = resolved;
+        }
+
+        const transporter = nodemailer.createTransport({
+          service: 'gmail',
+          auth: { user, pass },
+        });
+
+        await transporter.sendMail({
+          from: user,
+          to: targetEmail,
+          subject: String(args.subject || '').trim(),
+          text: String(args.body || '').trim(),
+        });
+
+        return `✅ Correo enviado exitosamente a ${targetEmail} con asunto "${args.subject}".`;
+      } catch (err: any) {
+        return `❌ Error al enviar correo por Gmail: ${err.message}`;
+      }
+    },
+  },
+];
+

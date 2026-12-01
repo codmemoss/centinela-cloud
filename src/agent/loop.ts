@@ -16,9 +16,10 @@ import { memoryTools } from '../tools/memory_tools.js';
 import { skillTools } from '../tools/skill_tools.js';
 import { telegramTools } from '../tools/telegram_tools.js';
 import { imageTools } from '../tools/image_tools.js';
+import { gmailTools } from '../tools/gmail_tools.js';
 import type { ToolDefinition } from '../tools/types.js';
 
-const LOCAL_TOOLS: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools];
+const LOCAL_TOOLS: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools, ...gmailTools];
 const LOCAL_TOOL_MAP = new Map<string, ToolDefinition>(LOCAL_TOOLS.map((t) => [t.name, t]));
 const LOCAL_TOOL_SCHEMAS: ToolSchema[] = LOCAL_TOOLS.map((t) => ({
   type: 'function',
