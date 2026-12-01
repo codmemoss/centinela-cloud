@@ -184,7 +184,11 @@ export async function bootstrap() {
     .slice(0, 32);
 
   const webhookHandler = isCloudProd
-    ? webhookCallback(bot, 'http', { secretToken: webhookSecret })
+    ? webhookCallback(bot, 'http', {
+        secretToken: webhookSecret,
+        onTimeout: 'return',
+        timeoutMilliseconds: 9000,
+      })
     : null;
 
   // Handler unificado de peticiones de diagnóstico, salud y Webhook de Telegram

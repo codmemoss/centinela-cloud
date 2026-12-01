@@ -83,6 +83,9 @@ export async function chatCompletion(
     options.model ?? config.DEFAULT_MODEL,
     'nvidia/nemotron-3.5-lightning:free',
     'google/gemma-4-31b-it:free',
+    'google/gemma-4-26b-a4b-it:free',
+    'nvidia/nemotron-3.5-super-vl:free',
+    'baidu/ernie-5.5-flash-preview:free',
   ].filter((m, i, arr) => arr.indexOf(m) === i);
 
   let lastError: Error | null = null;
@@ -115,8 +118,8 @@ export async function chatCompletion(
       if (!response.ok) {
         const detail = await response.text().catch(() => 'sin detalle');
         console.warn(`[OpenRouter] Fallo con modelo ${targetModel} (HTTP ${response.status}): ${detail.slice(0, 150)}`);
-        // Si es 402 (sin saldo) o 429 (rate limit), probamos con el siguiente modelo de respaldo
-        if (response.status === 402 || response.status === 429) {
+        // Si el proveedor falla por cuota, rate limit, no soportar tools o indisponibilidad, probamos el siguiente modelo
+        if ([400, 402, 404, 429, 500, 502, 503].includes(response.status)) {
           lastError = new Error(`OpenRouter HTTP ${response.status}: ${detail.slice(0, 200)}`);
           continue;
         }
