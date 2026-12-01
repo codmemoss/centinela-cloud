@@ -3,13 +3,32 @@ import { config } from '../config/env.js';
 import { getMemoryStore } from '../memory/memory.js';
 import {
   chatCompletion,
+  groqChatCompletion,
   generateCompletion,
   AnyMessage,
   ChatMessage,
   ToolSchema,
   SYSTEM_PROMPT,
 } from '../services/ai.js';
+import { buildSkillsPromptSection } from '../skills/loader.js';
 import { mcpManager } from '../mcp/manager.js';
+import { memoryTools } from '../tools/memory_tools.js';
+import { skillTools } from '../tools/skill_tools.js';
+import { telegramTools } from '../tools/telegram_tools.js';
+import { imageTools } from '../tools/image_tools.js';
+import { gmailTools } from '../tools/gmail_tools.js';
+import type { ToolDefinition } from '../tools/types.js';
+
+const LOCAL_TOOLS: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools, ...gmailTools];
+const LOCAL_TOOL_MAP = new Map<string, ToolDefinition>(LOCAL_TOOLS.map((t) => [t.name, t]));
+const LOCAL_TOOL_SCHEMAS: ToolSchema[] = LOCAL_TOOLS.map((t) => ({
+  type: 'function',
+  function: {
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters,
+  },
+}));
 
 let aiClient: GoogleGenAI | null = null;
 
@@ -21,7 +40,10 @@ function getGeminiClient(): GoogleGenAI {
     if (!config.GEMINI_API_KEY) {
       throw new Error('GEMINI_API_KEY no está configurada.');
     }
-    aiClient = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
+    aiClient = new GoogleGenAI({
+      apiKey: config.GEMINI_API_KEY,
+      httpOptions: { apiVersion: 'v1beta' },
+    });
   }
   return aiClient;
 }
@@ -38,20 +60,137 @@ function toChatMessages(history: HistoryMessage[], userPrompt: string): ChatMess
   ];
 }
 
-async function replyWithGemini(history: HistoryMessage[], userPrompt: string): Promise<string> {
-  const contents = history.map((m) => ({
+/** Limpia y normaliza JSON Schema con lista blanca estricta para Gemini functionDeclarations. */
+function sanitizeSchemaForGemini(schema: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
+
+  const union = (schema.anyOf ?? schema.oneOf) as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(union) && union.length > 0) {
+    const nonNull = union.find((u) => u && u.type !== 'null') ?? union[0];
+    return sanitizeSchemaForGemini(nonNull);
+  }
+
+  const clean: Record<string, unknown> = {};
+  if (Array.isArray(schema.type)) {
+    clean.type = schema.type.find((t) => t !== 'null') ?? 'string';
+  } else if (typeof schema.type === 'string') {
+    clean.type = schema.type;
+  }
+
+  if (typeof schema.description === 'string') {
+    clean.description = schema.description;
+  }
+  if (Array.isArray(schema.enum)) {
+    clean.enum = schema.enum;
+  }
+  if (Array.isArray(schema.required)) {
+    clean.required = schema.required;
+  }
+
+  if (schema.properties && typeof schema.properties === 'object') {
+    const props: Record<string, unknown> = {};
+    for (const [pk, pv] of Object.entries(schema.properties as Record<string, unknown>)) {
+      if (pv && typeof pv === 'object') {
+        props[pk] = sanitizeSchemaForGemini(pv as Record<string, unknown>);
+      }
+    }
+    clean.properties = props;
+    if (Array.isArray(clean.required)) {
+      clean.required = (clean.required as string[]).filter((r) => r in props);
+    }
+  }
+
+  if (schema.items && typeof schema.items === 'object') {
+    clean.items = sanitizeSchemaForGemini(schema.items as Record<string, unknown>);
+  }
+
+  if (!clean.type) clean.type = clean.properties ? 'object' : 'string';
+  if (clean.type === 'array' && !clean.items) clean.items = { type: 'string' };
+  return clean;
+}
+
+async function replyWithGemini(
+  userId: string,
+  history: HistoryMessage[],
+  userPrompt: string,
+  tools: ToolSchema[] = [],
+): Promise<string> {
+  const baseContents: any[] = history.map((m) => ({
     role: m.role === 'model' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
-  contents.push({ role: 'user', parts: [{ text: userPrompt }] });
+  baseContents.push({ role: 'user', parts: [{ text: userPrompt }] });
 
-  const response = await getGeminiClient().models.generateContent({
-    model: config.GEMINI_MODEL,
-    contents,
-    config: { systemInstruction: SYSTEM_PROMPT, temperature: 0.7 },
-  });
+  const functionDeclarations = tools.map((t) => ({
+    name: t.function.name,
+    description: t.function.description.slice(0, 512),
+    parameters: sanitizeSchemaForGemini(t.function.parameters as Record<string, unknown> | undefined),
+  }));
 
-  return response.text?.trim() || 'No se obtuvo una respuesta válida del modelo.';
+  const candidates = [
+    config.GEMINI_MODEL,
+    'gemini-3-flash-preview',
+    'gemini-flash-latest',
+    'gemini-2.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ].filter((m, i, arr) => Boolean(m) && arr.indexOf(m) === i);
+
+  let lastErr: unknown = null;
+  for (const model of candidates) {
+    try {
+      const contents = [...baseContents];
+      for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+        const response = await getGeminiClient().models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`,
+            temperature: 0.7,
+            ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
+          },
+        });
+
+        const calls = response.functionCalls;
+        if (!calls || calls.length === 0) {
+          const text = response.text?.trim();
+          if (text) return text;
+          break;
+        }
+
+        const modelContent = response.candidates?.[0]?.content;
+        if (modelContent) {
+          contents.push(modelContent);
+        }
+
+        const responseParts: any[] = [];
+        for (const call of calls) {
+          const name = call.name || '';
+          const args = (call.args ?? {}) as Record<string, unknown>;
+          console.log(`[Gemini Tool] → ${name} ${JSON.stringify(args).slice(0, 200)}`);
+
+          const localTool = LOCAL_TOOL_MAP.get(name);
+          const output = localTool
+            ? await localTool.execute(args, { userId })
+            : await mcpManager.callTool(name, args);
+          const trimmed = output.length > MAX_TOOL_OUTPUT ? `${output.slice(0, MAX_TOOL_OUTPUT)}\n…(truncado)` : output;
+
+          console.log(`[Gemini Tool] ← ${name}: ${trimmed.slice(0, 160)}`);
+          responseParts.push({
+            functionResponse: {
+              name,
+              response: { output: trimmed },
+            },
+          });
+        }
+        contents.push({ role: 'user', parts: responseParts });
+      }
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[Gemini] Fallo con ${model}:`, err instanceof Error ? err.message.slice(0, 150) : err);
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('No se obtuvo respuesta válida de Gemini.');
 }
 
 function parseArguments(raw: string | undefined): Record<string, unknown> {
@@ -65,16 +204,19 @@ function parseArguments(raw: string | undefined): Record<string, unknown> {
   }
 }
 
-/** Bucle agéntico real: razona, ejecuta herramientas MCP y vuelve a razonar con el resultado. */
+/** Bucle agéntico real: razona, ejecuta herramientas internas/MCP y vuelve a razonar con el resultado. */
 async function replyWithTools(
+  userId: string,
   history: HistoryMessage[],
   userPrompt: string,
   tools: ToolSchema[],
+  provider: 'openrouter' | 'groq' = 'openrouter',
 ): Promise<string> {
   const messages: AnyMessage[] = toChatMessages(history, userPrompt);
+  const caller = provider === 'groq' ? groqChatCompletion : chatCompletion;
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
-    const { message } = await chatCompletion(messages, { tools });
+    const { message } = await caller(messages, { tools });
 
     if (!message.tool_calls || message.tool_calls.length === 0) {
       const content = message.content?.trim();
@@ -96,12 +238,15 @@ async function replyWithTools(
 
     for (const call of message.tool_calls) {
       const args = parseArguments(call.function.arguments);
-      console.log(`[MCP] → ${call.function.name} ${JSON.stringify(args).slice(0, 200)}`);
+      console.log(`[Tool] → ${call.function.name} ${JSON.stringify(args).slice(0, 200)}`);
 
-      const output = await mcpManager.callTool(call.function.name, args);
+      const localTool = LOCAL_TOOL_MAP.get(call.function.name);
+      const output = localTool
+        ? await localTool.execute(args, { userId })
+        : await mcpManager.callTool(call.function.name, args);
       const trimmed = output.length > MAX_TOOL_OUTPUT ? `${output.slice(0, MAX_TOOL_OUTPUT)}\n…(truncado)` : output;
 
-      console.log(`[MCP] ← ${call.function.name}: ${trimmed.slice(0, 160)}`);
+      console.log(`[Tool] ← ${call.function.name}: ${trimmed.slice(0, 160)}`);
       messages.push({ role: 'tool', tool_call_id: call.id, content: trimmed });
     }
   }
@@ -130,21 +275,55 @@ export async function runAgenticLoop(userId: string, userPrompt: string): Promis
     const history = await memory.getHistory(userId, 10);
 
     let tools: ToolSchema[] = [];
-    if (config.OPENROUTER_API_KEY) {
-      tools = await mcpManager.getOpenRouterTools().catch((error: unknown) => {
+    if (config.OPENROUTER_API_KEY || config.GROQ_API_KEY) {
+      const mcpTools = await mcpManager.getOpenRouterTools().catch((error: unknown) => {
         console.error('[MCP] No se pudieron cargar herramientas:', error);
         return [];
       });
+      tools = [...LOCAL_TOOL_SCHEMAS, ...mcpTools];
     }
 
-    let responseText: string;
-    if (tools.length > 0) {
-      responseText = await replyWithTools(history, userPrompt, tools);
-    } else if (config.GEMINI_API_KEY) {
-      responseText = await replyWithGemini(history, userPrompt);
-    } else {
-      const result = await generateCompletion(toChatMessages(history, userPrompt));
-      responseText = result.content;
+    let responseText = '';
+    let lastErr: unknown = null;
+
+    // 1. Proveedor principal: OpenRouter (:free)
+    if (config.OPENROUTER_API_KEY) {
+      try {
+        responseText = tools.length > 0
+          ? await replyWithTools(userId, history, userPrompt, tools, 'openrouter')
+          : (await generateCompletion(toChatMessages(history, userPrompt))).content;
+      } catch (err) {
+        lastErr = err;
+        console.warn('[Failover] OpenRouter falló o alcanzó su límite diario, intentando respaldo gratuito...', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // 2. Primer respaldo gratuito ($0.00): Groq Free Tier (conserva todas las herramientas)
+    if (!responseText && config.GROQ_API_KEY) {
+      try {
+        responseText = await replyWithTools(userId, history, userPrompt, tools, 'groq');
+      } catch (err) {
+        lastErr = err;
+        console.warn('[Failover] Groq falló, intentando Gemini Free Tier...', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // 3. Segundo respaldo gratuito ($0.00): Google Gemini API directa (con herramientas completas)
+    if (!responseText && config.GEMINI_API_KEY) {
+      try {
+        responseText = await replyWithGemini(userId, history, userPrompt, tools);
+      } catch (err) {
+        lastErr = err;
+        console.warn('[Failover] Gemini falló:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    if (!responseText) {
+      const errMsg = lastErr instanceof Error ? lastErr.message : 'Sin proveedores disponibles';
+      if (errMsg.includes('429') && !config.GROQ_API_KEY && !config.GEMINI_API_KEY) {
+        return '⚠️ Mi pana, OpenRouter llegó a su límite gratuito de 50 mensajes por hoy y aún no tienes cargada una clave de respaldo (GEMINI_API_KEY o GROQ_API_KEY). Pásame una clave gratuita de Google AI Studio o Groq para seguir activo de una vez.';
+      }
+      throw lastErr instanceof Error ? lastErr : new Error(errMsg);
     }
 
     // Limpiar asteriscos y formateos residuales antes de persistir y enviar

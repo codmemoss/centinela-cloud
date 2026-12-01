@@ -63,14 +63,19 @@ export function loadMcpConfig(): McpConfig {
         console.warn(`[MCP] Servidor "${name}" omitido: falta la variable de entorno del token.`);
         continue;
       }
-      // Adaptar rutas locales de Windows cuando se ejecuta en Docker/Linux en la nube
+      // Adaptar rutas locales de Windows y usar binario global en Docker/Linux si está preinstalado
       if (server.type === 'stdio' && name === 'filesystem' && Array.isArray(server.args) && server.args.length > 0) {
         const args = [...server.args];
         const targetDir = args[args.length - 1];
         if (targetDir && !fs.existsSync(targetDir)) {
           args[args.length - 1] = process.cwd();
         }
-        servers[name] = { ...server, args };
+        const globalBin = '/usr/local/bin/mcp-server-filesystem';
+        if (fs.existsSync(globalBin)) {
+          servers[name] = { ...server, command: globalBin, args: [args[args.length - 1]] };
+        } else {
+          servers[name] = { ...server, args };
+        }
         continue;
       }
       servers[name] = server;

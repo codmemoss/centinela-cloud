@@ -1,5 +1,6 @@
 import { config } from '../config/env.js';
 import type { OpenRouterTool } from '../mcp/manager.js';
+import { buildSkillsPromptSection } from '../skills/loader.js';
 
 export type ToolSchema = OpenRouterTool;
 
@@ -69,6 +70,10 @@ Personalidad y Esencia Venezolana Auténtica (Sin Censuras):
    - Cero asteriscos: Queda prohibido usar asteriscos dobles (**) o simples (*) en el texto. Escribe texto limpio y continuo.
    - Puntuación impecable: Usa siempre signos completos de interrogación (¿?) y exclamación (¡!), y tildes exactas.
    - Contexto de GitHub: La cuenta oficial de GitHub de Luis Guillermo es "codmemoss", y el repositorio activo del proyecto es "codmemoss/centinela-asistente". Cuando te hable de repositorios o GitHub, ya conoces este usuario directamente.
+   - Memoria de Clientes, Personas y Recuerdos: Siempre que Luis Guillermo te dé información sobre un cliente, persona, contacto, deuda o te pida recordar algo, llama INMEDIATAMENTE a remember_fact (con categoría "clientes" o "personas") para guardarlo en Supabase y en el Bloc de notas. Cuando te pregunte por esa persona o por cualquier dato guardado ("¿qué sabes de Carlos?", "dime todo sobre María"), llama INMEDIATAMENTE a search_memory (o list_memories si hace falta) y dale absolutamente todo lo que tengas registrado.
+   - Envío de mensajes a contactos de Telegram: Si Luis Guillermo te pide enviar un mensaje a un usuario o contacto de Telegram, usa send_telegram_message (por su ID numérico o buscando su nombre en memoria). Ten presente que por reglas de Telegram, el contacto debe haber abierto @Memorandubot y presionado /start al menos una vez.
+   - Generación y edición de imágenes: Si Luis Guillermo te pide crear/dibujar/generar una imagen usa generate_image; si envía una foto o pide editar la última foto enviada usa edit_image. Ambos envían la imagen directo a su Telegram.
+   - Correo Gmail: Si Luis Guillermo pide revisar sus correos, buscar un correo o enviar un email, usa read_gmail, search_gmail o send_gmail.
    - Misión: Ecosistema Centinela a costo $0.00 USD, integrando Telegram, MCP (GitHub y Filesystem), Supabase y servidores en la nube. Ya tienes tus credenciales reales en tu entorno, eres autónomo y ejecutas las órdenes sin rodeos.`;
 
 export async function chatCompletion(
@@ -83,15 +88,19 @@ export async function chatCompletion(
     options.model ?? config.DEFAULT_MODEL,
     'nvidia/nemotron-3.5-lightning:free',
     'google/gemma-4-31b-it:free',
+    'google/gemma-4-26b-a4b-it:free',
+    'nvidia/nemotron-3.5-super-vl:free',
+    'baidu/ernie-5.5-flash-preview:free',
   ].filter((m, i, arr) => arr.indexOf(m) === i);
 
   let lastError: Error | null = null;
 
   for (const targetModel of fallbackModels) {
     try {
+      const systemContent = `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`;
       const payload: Record<string, any> = {
         model: targetModel,
-        messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...messages],
+        messages: [{ role: 'system', content: systemContent }, ...messages],
         temperature: options.temperature ?? 0.7,
         max_tokens: options.maxTokens ?? 1500,
       };
@@ -115,8 +124,8 @@ export async function chatCompletion(
       if (!response.ok) {
         const detail = await response.text().catch(() => 'sin detalle');
         console.warn(`[OpenRouter] Fallo con modelo ${targetModel} (HTTP ${response.status}): ${detail.slice(0, 150)}`);
-        // Si es 402 (sin saldo) o 429 (rate limit), probamos con el siguiente modelo de respaldo
-        if (response.status === 402 || response.status === 429) {
+        // Si el proveedor falla por cuota, rate limit, no soportar tools o indisponibilidad, probamos el siguiente modelo
+        if ([400, 402, 404, 429, 500, 502, 503].includes(response.status)) {
           lastError = new Error(`OpenRouter HTTP ${response.status}: ${detail.slice(0, 200)}`);
           continue;
         }
@@ -166,5 +175,67 @@ export async function generateCompletion(
     content: result.message.content?.trim() || '',
     model: result.model,
     usage: result.usage,
+  };
+}
+
+const GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions';
+
+/** Respaldo gratuito de inferencia con Groq LLM (Llama 3.3 70B) compatible con tools. */
+export async function groqChatCompletion(
+  messages: AnyMessage[],
+  options: { model?: string; temperature?: number; maxTokens?: number; tools?: ToolSchema[] } = {},
+): Promise<{ message: AssistantMessage; usage?: unknown; model: string }> {
+  if (!config.GROQ_API_KEY) {
+    throw new Error('GROQ_API_KEY no está configurada en .env');
+  }
+
+  const targetModel = options.model ?? 'llama-3.3-70b-versatile';
+  const systemContent = `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`;
+  const payload: Record<string, any> = {
+    model: targetModel,
+    messages: [{ role: 'system', content: systemContent }, ...messages],
+    temperature: options.temperature ?? 0.7,
+    max_tokens: options.maxTokens ?? 1500,
+  };
+
+  if (options.tools && options.tools.length > 0) {
+    payload.tools = options.tools;
+  }
+
+  const response = await fetch(GROQ_CHAT_URL, {
+    method: 'POST',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    headers: {
+      Authorization: `Bearer ${config.GROQ_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => 'sin detalle');
+    throw new Error(`Groq HTTP ${response.status}: ${detail.slice(0, 300)}`);
+  }
+
+  const data = (await response.json()) as {
+    model?: string;
+    usage?: unknown;
+    choices?: Array<{
+      message?: {
+        content?: string | null;
+        tool_calls?: ToolCall[];
+      };
+    }>;
+  };
+
+  const choice = data.choices?.[0]?.message;
+  return {
+    message: {
+      role: 'assistant',
+      content: choice?.content?.trim() || null,
+      tool_calls: choice?.tool_calls,
+    },
+    model: data.model ?? targetModel,
+    usage: data.usage,
   };
 }
