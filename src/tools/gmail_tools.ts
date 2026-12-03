@@ -215,6 +215,12 @@ export const gmailTools: ToolDefinition[] = [
         const client = createImapClient(user, pass);
         await client.connect();
 
+        // Detectar dinámicamente la ruta real de la papelera (ej. [Gmail]/Papelera o [Gmail]/Trash)
+        const mailboxes = await client.list();
+        const trashBox = mailboxes.find((m) => m.specialUse === '\\Trash')
+          ?? mailboxes.find((m) => /papelera|trash/i.test(m.path));
+        const trashPath = trashBox?.path || '[Gmail]/Papelera';
+
         const lock = await client.getMailboxLock('INBOX');
         try {
           const criteria = args.unreadOnly ? { seen: false } : { all: true };
@@ -275,6 +281,12 @@ export const gmailTools: ToolDefinition[] = [
         const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
         const client = createImapClient(user, pass);
         await client.connect();
+
+        // Detectar dinámicamente la ruta real de la papelera (ej. [Gmail]/Papelera o [Gmail]/Trash)
+        const mailboxes = await client.list();
+        const trashBox = mailboxes.find((m) => m.specialUse === '\\Trash')
+          ?? mailboxes.find((m) => /papelera|trash/i.test(m.path));
+        const trashPath = trashBox?.path || '[Gmail]/Papelera';
 
         const lock = await client.getMailboxLock('INBOX');
         try {
@@ -395,6 +407,12 @@ export const gmailTools: ToolDefinition[] = [
         const client = createImapClient(user, pass);
         await client.connect();
 
+        // Detectar dinámicamente la ruta real de la papelera (ej. [Gmail]/Papelera o [Gmail]/Trash)
+        const mailboxes = await client.list();
+        const trashBox = mailboxes.find((m) => m.specialUse === '\\Trash')
+          ?? mailboxes.find((m) => /papelera|trash/i.test(m.path));
+        const trashPath = trashBox?.path || '[Gmail]/Papelera';
+
         const lock = await client.getMailboxLock('INBOX');
         let deletedCount = 0;
         let trashUids: number[] = [];
@@ -432,7 +450,7 @@ export const gmailTools: ToolDefinition[] = [
           }
 
           if (toDelete.length > 0) {
-            const moveRes = await client.messageMove(toDelete, '[Gmail]/Trash', { uid: true });
+            const moveRes = await client.messageMove(toDelete, trashPath, { uid: true });
             deletedCount = toDelete.length;
             if (moveRes && typeof moveRes === 'object' && 'uidMap' in moveRes && moveRes.uidMap instanceof Map) {
               trashUids = Array.from(moveRes.uidMap.values());
@@ -442,10 +460,10 @@ export const gmailTools: ToolDefinition[] = [
           lock.release();
         }
 
-        // Eliminar permanentemente los correos recién movidos a [Gmail]/Trash
+        // Eliminar permanentemente los correos recién movidos a la papelera
         let permanentlyDeleted = 0;
         if (trashUids.length > 0) {
-          const trashLock = await client.getMailboxLock('[Gmail]/Trash');
+          const trashLock = await client.getMailboxLock(trashPath);
           try {
             await client.messageDelete(trashUids, { uid: true });
             permanentlyDeleted = trashUids.length;
