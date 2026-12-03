@@ -327,54 +327,61 @@ export const gmailTools: ToolDefinition[] = [
   {
     name: 'delete_gmail',
     description:
-      'Mueve a la papelera correos de Gmail que coincidan con una búsqueda (remitente, asunto o palabra clave), PROTEGIENDO SIEMPRE y sin borrar nunca los correos marcados como Importantes (\\Important) o con Estrella/Destacados (\\Flagged).',
+      'Mueve a la papelera exactamente la cantidad de correos solicitada por Luis Guillermo (con o sin filtro de búsqueda), PROTEGIENDO SIEMPRE los marcados como Importantes (\\Important) o con Estrella/Destacados (\\Flagged).',
     parameters: {
       type: 'object',
       properties: {
+        count: {
+          type: 'number',
+          description: 'Cantidad exacta de correos a borrar (ej: 5, 20, 50, hasta 200 por operación).',
+        },
         query: {
           type: 'string',
-          description: 'Texto, remitente o asunto de los correos a limpiar/borrar (ej: "promoción", "newsletter", "boletín").',
-        },
-        limit: {
-          type: 'number',
-          description: 'Máximo de correos a revisar/borrar en esta operación (por defecto 10, máximo 30).',
+          description: 'Filtro opcional de remitente, asunto o palabra clave. Si se omite, revisa los correos más recientes de INBOX.',
         },
       },
-      required: ['query'],
+      required: ['count'],
     },
     execute: async (args) => {
       try {
         const { user, pass } = getGmailCredentials();
+        const requestedCount = Math.min(Math.max(Number(args.count ?? args.limit) || 1, 1), 200);
         const q = String(args.query || '').trim();
-        if (!q) {
-          return '⚠️ Indica qué correos deseas borrar (remitente, asunto o palabra clave).';
-        }
-        const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 30);
 
         const client = createImapClient(user, pass);
         await client.connect();
 
         const lock = await client.getMailboxLock('INBOX');
         try {
-          const uids = (await client.search({ or: [{ subject: q }, { from: q }, { body: q }] }, { uid: true })) || [];
-          const targetUids = uids.slice(-limit);
-          if (targetUids.length === 0) {
-            return `ℹ️ No se encontraron correos que coincidan con "${q}".`;
+          const criteria = q ? { or: [{ subject: q }, { from: q }, { body: q }] } : { all: true };
+          const uids = (await client.search(criteria, { uid: true })) || [];
+          if (uids.length === 0) {
+            return q
+              ? `ℹ️ No se encontraron correos que coincidan con "${q}".`
+              : 'ℹ️ La bandeja de entrada está vacía.';
           }
 
+          // Revisar desde los más recientes hacia atrás hasta completar la cantidad exacta pedida
+          const orderedUids = [...uids].reverse();
           const toDelete: number[] = [];
           const protectedList: string[] = [];
 
-          for await (const msg of client.fetch(targetUids, { envelope: true, flags: true, labels: true }, { uid: true })) {
-            const isStarred = msg.flags?.has('\\Flagged') ?? false;
-            const isImportant = msg.labels?.has('\\Important') ?? false;
-            const subject = msg.envelope?.subject || '(sin asunto)';
+          // Procesar en lotes para no descargar toda la bandeja si solo pidió pocos
+          const batchSize = Math.min(orderedUids.length, Math.max(requestedCount * 2, 30));
+          for (let offset = 0; offset < orderedUids.length && toDelete.length < requestedCount; offset += batchSize) {
+            const slice = orderedUids.slice(offset, offset + batchSize);
+            for await (const msg of client.fetch(slice, { envelope: true, flags: true, labels: true }, { uid: true })) {
+              if (toDelete.length >= requestedCount) break;
+              const isStarred = msg.flags?.has('\\Flagged') ?? false;
+              const isImportant = msg.labels?.has('\\Important') ?? false;
+              const subject = msg.envelope?.subject || '(sin asunto)';
 
-            if (isStarred || isImportant) {
-              const reason = isStarred && isImportant ? 'estrella e importante' : isStarred ? 'estrella/destacado' : 'importante';
-              protectedList.push(`"${subject}" (${reason})`);
-            } else {
-              toDelete.push(msg.uid);
+              if (isStarred || isImportant) {
+                const reason = isStarred && isImportant ? 'estrella e importante' : isStarred ? 'estrella/destacado' : 'importante';
+                protectedList.push(`"${subject}" (${reason})`);
+              } else {
+                toDelete.push(msg.uid);
+              }
             }
           }
 
@@ -382,7 +389,7 @@ export const gmailTools: ToolDefinition[] = [
             await client.messageMove(toDelete, '[Gmail]/Trash', { uid: true });
           }
 
-          return `🗑️ Limpieza completada para "${q}":\n- Movidos a la papelera: ${toDelete.length} correo(s).\n- Protegidos (NO borrados por ser importantes o destacados): ${protectedList.length}${protectedList.length > 0 ? `\n  Ejemplos protegidos: ${protectedList.slice(0, 5).join(', ')}` : ''}`;
+          return `🗑️ Limpieza completada${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a la papelera: ${toDelete.length} correo(s).\n- Protegidos y omitidos (importantes o con estrella): ${protectedList.length}${protectedList.length > 0 ? `\n  Ejemplos protegidos: ${protectedList.slice(0, 5).join(', ')}` : ''}`;
         } finally {
           lock.release();
           await client.logout();
