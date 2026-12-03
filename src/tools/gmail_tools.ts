@@ -23,17 +23,61 @@ function createImapClient(user: string, pass: string): ImapFlow {
   });
 }
 
+function decodeQuotedPrintable(input: string): string {
+  const unwrapped = input.replace(/=\r?\n/g, '');
+  const bytes: number[] = [];
+  for (let i = 0; i < unwrapped.length; i++) {
+    if (unwrapped[i] === '=' && /^[0-9A-Fa-f]{2}$/.test(unwrapped.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(unwrapped.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      const code = unwrapped.charCodeAt(i);
+      if (code < 128) {
+        bytes.push(code);
+      } else {
+        bytes.push(...Buffer.from(unwrapped[i], 'utf8'));
+      }
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
 function extractPlainPreview(rawSource: Buffer | undefined): string {
   if (!rawSource) return '';
   const text = rawSource.toString('utf8');
   const bodyIdx = text.search(/\r?\n\r?\n/);
-  const body = bodyIdx >= 0 ? text.slice(bodyIdx + 2) : text;
+  let body = bodyIdx >= 0 ? text.slice(bodyIdx + 2) : text;
+
+  // Intentar extraer la parte text/plain si es multipart
+  const plainMatch = body.match(/Content-Type:\s*text\/plain[^\r\n]*[\s\S]*?\r?\n\r?\n([\s\S]*?)(?=\r?\n--[^\r\n]+|$)/i);
+  if (plainMatch && plainMatch[1]) {
+    const headerBlock = body.slice(Math.max(0, (plainMatch.index ?? 0)), (plainMatch.index ?? 0) + 300);
+    body = /base64/i.test(headerBlock)
+      ? Buffer.from(plainMatch[1].replace(/\s+/g, ''), 'base64').toString('utf8')
+      : decodeQuotedPrintable(plainMatch[1]);
+  } else {
+    body = decodeQuotedPrintable(body);
+  }
+
   const cleaned = body
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/=\r?\n/g, '')
+    .replace(/--[A-Za-z0-9_=.-]{8,}(?:--)?/g, ' ')
+    .replace(/(?:Content-Type|Content-Transfer-Encoding|MIME-Version|Content-Disposition):[^\r\n]*/gi, ' ')
+    .replace(/boundary="[^"]*"/gi, ' ')
+    .replace(/charset="?[^\s";]+"?/gi, ' ')
+    .replace(/https?:\/\/\S{60,}/g, '[enlace]')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned.slice(0, 400);
+
+  if (!cleaned) return '(Sin texto legible)';
+  return cleaned.length > 180 ? `${cleaned.slice(0, 177)}...` : cleaned;
 }
 
 type UrgencyLevel = 'URGENTE' | 'MEDIA' | 'BAJA';
@@ -69,19 +113,19 @@ function formatByUrgency(
   if (groups.URGENTE.length > 0) {
     sections.push(
       `🔴 URGENTE (${groups.URGENTE.length}):\n` +
-        groups.URGENTE.map((m) => `- De: ${m.from} | ${m.date}\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n'),
+        groups.URGENTE.map((m) => `• De: ${m.from} (${m.date})\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n\n'),
     );
   }
   if (groups.MEDIA.length > 0) {
     sections.push(
       `🟡 PRIORIDAD MEDIA (${groups.MEDIA.length}):\n` +
-        groups.MEDIA.map((m) => `- De: ${m.from} | ${m.date}\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n'),
+        groups.MEDIA.map((m) => `• De: ${m.from} (${m.date})\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n\n'),
     );
   }
   if (groups.BAJA.length > 0) {
     sections.push(
       `🟢 BAJA / INFORMATIVO (${groups.BAJA.length}):\n` +
-        groups.BAJA.map((m) => `- De: ${m.from} | ${m.date}\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n'),
+        groups.BAJA.map((m) => `• De: ${m.from} (${m.date})\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n\n'),
     );
   }
   return sections.join('\n\n');
