@@ -8,6 +8,7 @@ import { config, isConfigValid, missingRequired } from './config/env.js';
 import { createTelegramBot } from './telegram/bot.js';
 import { getMemoryStore } from './memory/memory.js';
 import { runAgenticLoop } from './agent/loop.js';
+import { checkNewUnreadEmailsAndNotify } from './tools/gmail_tools.js';
 
 // utils
 function cleanFormatting(text: string): string {
@@ -82,6 +83,9 @@ async function runAutonomousRoutine(memory: ReturnType<typeof getMemoryStore>) {
     if (healthIssues.length > 0) {
       console.log(`[Autonomía → Salud] ${healthIssues.join(' | ')}`);
     }
+
+    // Revisar si hay correos nuevos en Gmail y avisar por urgencia en Telegram
+    await checkNewUnreadEmailsAndNotify(memory);
   }, healthCheckInterval);
 
   // 3. Resumen de memoria cada 30 minutos

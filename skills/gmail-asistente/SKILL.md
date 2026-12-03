@@ -7,7 +7,7 @@ description: Lee correos recientes o no leídos, busca mensajes por remitente o 
 
 Cuando Luis Guillermo pida revisar su correo, buscar un mensaje o enviar un email:
 
-1. **Revisar bandeja (`read_gmail`)**: Usa `unreadOnly: true` si pide solo los correos nuevos/no leídos, o `limit` para ver los últimos recibidos. Resume remitente, asunto y contenido clave de forma clara y sin asteriscos.
+1. **Revisar bandeja (`read_gmail`)**: Usa `unreadOnly: true` si pide solo los correos nuevos/no leídos, o `limit` para ver los últimos recibidos. Preséntalos siempre **organizados por tipo de urgencia** (🔴 Urgente, 🟡 Media, 🟢 Baja) resumiendo remitente, asunto y contenido clave sin asteriscos.
 2. **Buscar correos (`search_gmail`)**: Busca por nombre de persona, empresa o asunto (`query`).
 3. **Enviar correos (`send_gmail`)**: Envía correos indicando `to` (correo o nombre del contacto guardado en memoria), `subject` y `body` bien redactado según el tono que pida Luis Guillermo.
 

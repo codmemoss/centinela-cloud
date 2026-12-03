@@ -36,6 +36,116 @@ function extractPlainPreview(rawSource: Buffer | undefined): string {
   return cleaned.slice(0, 400);
 }
 
+type UrgencyLevel = 'URGENTE' | 'MEDIA' | 'BAJA';
+
+function classifyUrgency(subject: string, preview: string, from: string): UrgencyLevel {
+  const text = `${subject} ${preview} ${from}`.toLowerCase();
+  const highKeywords = [
+    'urgente', 'urgent', 'inmediato', 'alerta', 'security', 'seguridad', 'factura', 'invoice',
+    'pago', 'payment', 'vencido', 'overdue', 'banco', 'bank', 'código', 'code', 'verificación',
+    'error', 'crítico', 'critical', 'suspend', 'bloqueo', 'contrato', 'cliente',
+  ];
+  if (highKeywords.some((k) => text.includes(k))) return 'URGENTE';
+
+  const mediumKeywords = [
+    'reunión', 'meeting', 'solicitud', 'pedido', 'proyecto', 'project', 'respuesta', 'reply',
+    'cotización', 'propuesta', 'github', 'render', 'supabase', 'confirmación',
+  ];
+  if (mediumKeywords.some((k) => text.includes(k))) return 'MEDIA';
+
+  return 'BAJA';
+}
+
+function formatByUrgency(
+  items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }>,
+): string {
+  const groups: Record<UrgencyLevel, typeof items> = {
+    URGENTE: items.filter((i) => i.urgency === 'URGENTE'),
+    MEDIA: items.filter((i) => i.urgency === 'MEDIA'),
+    BAJA: items.filter((i) => i.urgency === 'BAJA'),
+  };
+
+  const sections: string[] = [];
+  if (groups.URGENTE.length > 0) {
+    sections.push(
+      `🔴 URGENTE (${groups.URGENTE.length}):\n` +
+        groups.URGENTE.map((m) => `- De: ${m.from} | ${m.date}\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n'),
+    );
+  }
+  if (groups.MEDIA.length > 0) {
+    sections.push(
+      `🟡 PRIORIDAD MEDIA (${groups.MEDIA.length}):\n` +
+        groups.MEDIA.map((m) => `- De: ${m.from} | ${m.date}\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n'),
+    );
+  }
+  if (groups.BAJA.length > 0) {
+    sections.push(
+      `🟢 BAJA / INFORMATIVO (${groups.BAJA.length}):\n` +
+        groups.BAJA.map((m) => `- De: ${m.from} | ${m.date}\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n'),
+    );
+  }
+  return sections.join('\n\n');
+}
+
+/** Revisa si hay correos nuevos sin leer y envía un aviso organizado por urgencia a Telegram. */
+export async function checkNewUnreadEmailsAndNotify(
+  memory: ReturnType<typeof getMemoryStore>,
+): Promise<void> {
+  if (!config.GMAIL_USER || !config.GMAIL_APP_PASSWORD || !config.TELEGRAM_BOT_TOKEN) return;
+  const targetUserId = config.ALLOWED_TELEGRAM_USER_ID[0];
+  if (!targetUserId) return;
+
+  try {
+    const { user, pass } = getGmailCredentials();
+    const client = createImapClient(user, pass);
+    await client.connect();
+
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const uids = (await client.search({ seen: false }, { uid: true })) || [];
+      if (uids.length === 0) return;
+
+      const lastNotifiedRaw = await memory.getMemory(targetUserId, 'system:lastNotifiedGmailUid');
+      const lastUid = Number(lastNotifiedRaw || 0);
+      const newUids = uids.filter((u) => u > lastUid).slice(-10);
+      if (newUids.length === 0) return;
+
+      const items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }> = [];
+      for await (const msg of client.fetch(newUids, { envelope: true, source: true }, { uid: true })) {
+        const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
+        const subject = msg.envelope?.subject || '(sin asunto)';
+        const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
+        const preview = extractPlainPreview(msg.source);
+        items.push({
+          uid: msg.uid,
+          from,
+          subject,
+          date,
+          preview,
+          urgency: classifyUrgency(subject, preview, from),
+        });
+      }
+
+      if (items.length === 0) return;
+      const maxUid = Math.max(...items.map((i) => i.uid));
+      await memory.setMemory(targetUserId, 'system:lastNotifiedGmailUid', String(maxUid));
+
+      const text = `📬 ¡Épale, Luis Guillermo! Tienes ${items.length} correo(s) nuevo(s) en Gmail, organizados por urgencia:\n\n${formatByUrgency(items)}`.slice(0, 3900);
+      await fetch(`https://api.telegram.org/bot${config.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: targetUserId, text }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } finally {
+      lock.release();
+      await client.logout();
+    }
+  } catch (err) {
+    console.warn('[Gmail Monitor] Error al revisar correos nuevos:', err instanceof Error ? err.message : err);
+  }
+}
+
 export const gmailTools: ToolDefinition[] = [
   {
     name: 'read_gmail',
@@ -73,15 +183,22 @@ export const gmailTools: ToolDefinition[] = [
               : '📭 La bandeja de entrada está vacía.';
           }
 
-          const lines: string[] = [];
+          const items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }> = [];
           for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
             const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
             const subject = msg.envelope?.subject || '(sin asunto)';
             const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
             const preview = extractPlainPreview(msg.source);
-            lines.push(`- De: ${from} | Fecha: ${date} | Asunto: ${subject}\n  Extracto: ${preview}`);
+            items.push({
+              uid: msg.uid,
+              from,
+              subject,
+              date,
+              preview,
+              urgency: classifyUrgency(subject, preview, from),
+            });
           }
-          return lines.reverse().join('\n\n');
+          return formatByUrgency(items);
         } finally {
           lock.release();
           await client.logout();
