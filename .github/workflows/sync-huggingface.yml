@@ -34,4 +34,14 @@ jobs:
           HF_SPACE: ${{ secrets.HF_SPACE }}
         if: env.HF_TOKEN != '' && env.HF_SPACE != ''
         run: |
-          git push --force https://user:$HF_TOKEN@huggingface.co/spaces/$HF_SPACE main
+          askpass="$(mktemp)"
+          trap 'rm -f "$askpass"' EXIT
+          cat <<'EOF' > "$askpass"
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "user" ;;
+            *) echo "$HF_TOKEN" ;;
+          esac
+          EOF
+          chmod +x "$askpass"
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git push --force "https://huggingface.co/spaces/$HF_SPACE" main

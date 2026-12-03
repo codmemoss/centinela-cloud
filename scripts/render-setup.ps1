@@ -116,23 +116,45 @@ $margen = 750 - $horas
 Write-Host ("Presupuesto: {0} h de 750 h del plan free este mes ({1} días). Margen: {2} h." -f $horas, $dias, $margen)
 if ($margen -lt 12) { Write-Warning 'Margen muy ajustado: no crees otro servicio free ni dejes procesos duplicados.' }
 
-# --- 5. Variables de entorno desde .env ---
+# --- 5. Variables de entorno desde .env (conservando las existentes en Render) ---
 $allow = @(
   'TELEGRAM_BOT_TOKEN', 'ALLOWED_TELEGRAM_USER_ID', 'OPENROUTER_API_KEY', 'DEFAULT_MODEL',
-  'GEMINI_API_KEY', 'GROQ_API_KEY', 'GROQ_MODEL', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
-  'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'GITHUB_PERSONAL_ACCESS_TOKEN', 'SUPABASE_MCP_TOKEN'
+  'GEMINI_API_KEY', 'GEMINI_MODEL', 'GROQ_API_KEY', 'GROQ_MODEL', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
+  'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY', 'GITHUB_PERSONAL_ACCESS_TOKEN',
+  'SUPABASE_MCP_TOKEN', 'GMAIL_USER', 'GMAIL_APP_PASSWORD'
 )
-$vars = @()
+$merged = @{}
+try {
+  $currentVars = Invoke-Render 'GET' "/services/$serviceId/env-vars" $null
+  foreach ($item in $currentVars) {
+    $ev = if ($null -ne $item.envVar) { $item.envVar } else { $item }
+    if ($ev.key) {
+      $merged[$ev.key] = [string]$ev.value
+    }
+  }
+} catch {
+  Write-Warning "No se pudieron consultar las variables actuales en Render: $($_.Exception.Message)"
+}
+
 if (Test-Path $EnvFile) {
   foreach ($line in Get-Content $EnvFile) {
     if ($line -match '^\s*#' -or $line -notmatch '=') { continue }
-    $k = ($line -split '=', 2)[0].Trim()
-    $v = ($line -split '=', 2)[1].Trim()
-    if ($allow -contains $k -and $v) { $vars += @{ key = $k; value = $v } }
+    $parts = $line -split '=', 2
+    $k = $parts[0].Trim()
+    $v = $parts[1].Trim()
+    if (($v.StartsWith('"') -and $v.EndsWith('"') -and $v.Length -ge 2) -or
+        ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2)) {
+      $v = $v.Substring(1, $v.Length - 2)
+    }
+    if ($allow -contains $k -and $v) { $merged[$k] = $v }
   }
 }
-foreach ($fixed in @(@{ key = 'NODE_ENV'; value = 'production' }, @{ key = 'DATABASE_PROVIDER'; value = 'supabase' })) {
-  $vars = @($vars | Where-Object { $_.key -ne $fixed.key }) + $fixed
+$merged['NODE_ENV'] = 'production'
+$merged['DATABASE_PROVIDER'] = 'supabase'
+
+$vars = @()
+foreach ($k in ($merged.Keys | Sort-Object)) {
+  $vars += @{ key = $k; value = $merged[$k] }
 }
 if ($vars.Count -eq 0) { Write-Warning 'No se encontraron variables en .env; revisa la ruta.' }
 else {

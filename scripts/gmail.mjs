@@ -1,377 +1,695 @@
 #!/usr/bin/env node
-import { execSync } from 'child_process';
-import { writeFileSync, appendFileSync } from 'fs';
-import * as path from 'path';
-import * as url from 'url';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ImapFlow } from 'imapflow';
+import nodemailer from 'nodemailer';
 
-// Configuración por defecta (se leen credenciales del Manager de Windows o env)
-const DEFAULT_IMAP_HOST = 'imap.gmail.com';
-const DEFAULT_IMAP_PORT = 993;
-const DEFAULT_SMTP_HOST = 'smtp.gmail.com';
-const DEFAULT_SMTP_PORT = 587;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
-// Rutas
-const LOG_FILE = path.join(path.dirname(new URL(import.meta.url).pathname), 'logs', 'gmail-audit.log');
-const STATE_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), 'state');
-ensureDir(LOG_FILE);
-ensureDir(STATE_DIR);
+export const LOG_FILE = path.join(__dirname, 'logs', 'gmail-audit.log');
+export const STATE_DIR = path.join(__dirname, 'state');
+export const DRAFT_FILE = path.join(STATE_DIR, 'draft.json');
+export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-// Asegurar directorios
-function ensureDir(filePath) {
-  const dir = path.dirname(filePath);
-  try { require('fs').mkdirSync(dir, { recursive: true }); } catch {}
+function ensureStorageDirs() {
+  mkdirSync(path.dirname(LOG_FILE), { recursive: true });
+  mkdirSync(STATE_DIR, { recursive: true });
 }
 
-// Log de operaciones destructivas
 function logAudit(operation, uid, subject, result) {
+  ensureStorageDirs();
   const timestamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const entry = `[${timestamp}] UID:${uid} ASUNTO:${subject || 'N/A'} ACCIÓN:${operation} RESULTADO:${result}\n`;
-  try { appendFileSync(LOG_FILE, entry); } catch {}
+  const safeSubject = String(subject || 'N/A').replace(/[\r\n]+/g, ' ');
+  const entry = `[${timestamp}] UID:${uid} ASUNTO:${safeSubject} ACCIÓN:${operation} RESULTADO:${result}\n`;
+  try {
+    appendFileSync(LOG_FILE, entry, 'utf8');
+  } catch {
+    // No bloquear la operación si el log falla
+  }
 }
 
-// Leer credenciales: preferente del Credential Manager de Windows, fallback env
-function getCredentials() {
-  // Intentar obtener del Credential Manager via cmdkey
-  let user = process.env.GMAIL_USER;
-  let pass = process.env.GMAIL_APP_PASSWORD;
+export function isValidPositiveUid(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0;
+}
 
-  if (!user || !pass) {
-    try {
-      // Usar cmdkey /list para ver credenciales guardadas
-      const output = execSync('cmdkey /list', { encoding: 'utf8' }).toString();
-      // Buscar la entrada "CentinelaGmail"
-      const lines = output.split('\n');
-      for (const line of lines) {
-        if (line.includes('CentinelaGmail')) {
-          // Formato: "Nombre de credencial    Tipo: RSTATION  Nombre de usuario: usr@gmail.com"
-          const userMatch = line.match(/Nombre de usuario:\s(.+)/i);
-          if (userMatch) {
-            user = userMatch[1].trim();
-          }
-          // La contraseña no se muestra con cmdkey /list, necesitamos otro enfoque
-          // Usaremos variables de entorno como fallback
-          break;
-        }
-      }
-    } catch (e) {
-      // cmdkey no disponible o error, continuar con env
+export function parseCliArgs(argv) {
+  const [commandRaw, ...rest] = argv;
+  const command = commandRaw ? String(commandRaw).toLowerCase() : '';
+  const options = {};
+
+  for (let i = 0; i < rest.length; i++) {
+    const token = rest[i];
+    if (!token.startsWith('--')) continue;
+    const key = token.slice(2);
+    const next = rest[i + 1];
+    if (next !== undefined && !next.startsWith('--')) {
+      options[key] = next;
+      i += 1;
+    } else {
+      options[key] = true;
     }
   }
 
-  // Fallback a variables de entorno
-  if (!user) user = process.env.GMAIL_USER || '';
-  if (!pass) pass = process.env.GMAIL_APP_PASSWORD || '';
+  return { command, options };
+}
 
+export function normalizeCharset(charset) {
+  const cleaned = String(charset || 'utf-8').trim().replace(/^["']|["']$/g, '').toLowerCase();
+  if (cleaned === 'latin1' || cleaned === 'iso_8859-1' || cleaned === 'iso-8859-1') return 'iso-8859-1';
+  if (cleaned === 'cp1252' || cleaned === 'windows-1252') return 'windows-1252';
+  if (cleaned === 'utf8' || cleaned === 'utf-8') return 'utf-8';
+  return cleaned || 'utf-8';
+}
+
+export function decodeBytesWithCharset(bytes, charset = 'utf-8') {
+  const norm = normalizeCharset(charset);
+  try {
+    return new TextDecoder(norm).decode(bytes);
+  } catch {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+}
+
+export function decodeQuotedPrintable(input, charset = 'utf-8') {
+  const unwrapped = String(input || '').replace(/=\r?\n/g, '');
+  const bytes = [];
+  for (let i = 0; i < unwrapped.length; i++) {
+    if (unwrapped[i] === '=' && /^[0-9A-Fa-f]{2}$/.test(unwrapped.slice(i + 1, i + 3))) {
+      bytes.push(Number.parseInt(unwrapped.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      const code = unwrapped.charCodeAt(i);
+      if (code < 128) {
+        bytes.push(code);
+      } else {
+        bytes.push(...Buffer.from(unwrapped[i], 'utf8'));
+      }
+    }
+  }
+  return decodeBytesWithCharset(Uint8Array.from(bytes), charset);
+}
+
+function splitHeaderAndBody(rawPart) {
+  const match = rawPart.match(/\r?\n\r?\n/);
+  if (!match || match.index === undefined) {
+    return { headers: '', body: rawPart };
+  }
+  return {
+    headers: rawPart.slice(0, match.index),
+    body: rawPart.slice(match.index + match[0].length),
+  };
+}
+
+function parseMimeHeaders(headerBlock) {
+  const unfolded = headerBlock.replace(/\r?\n[ \t]+/g, ' ');
+  const ctMatch = unfolded.match(/^Content-Type:\s*([^\r\n]+)/im);
+  const ctValue = ctMatch ? ctMatch[1] : '';
+  const mimeTypeMatch = ctValue.match(/^\s*([^;\s]+)/i);
+  const contentType = mimeTypeMatch ? mimeTypeMatch[1].toLowerCase() : 'text/plain';
+  const charsetMatch = ctValue.match(/charset\s*=\s*"?([^";\s]+)"?/i);
+  const charset = charsetMatch ? charsetMatch[1] : 'utf-8';
+  const boundaryMatch = ctValue.match(/boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = boundaryMatch ? (boundaryMatch[1] ?? boundaryMatch[2]) : undefined;
+  const cteMatch = unfolded.match(/^Content-Transfer-Encoding:\s*([^\r\n;]+)/im);
+  const encoding = cteMatch ? cteMatch[1].trim().toLowerCase() : '7bit';
+  return { contentType, charset, encoding, boundary };
+}
+
+function collectMimeParts(headersText, bodyText, depth = 0) {
+  if (depth > 8) return [];
+  const meta = parseMimeHeaders(headersText);
+
+  if (meta.contentType.startsWith('multipart/') && meta.boundary) {
+    const marker = `--${meta.boundary}`;
+    const chunks = bodyText.split(marker);
+    const parts = [];
+    for (let i = 1; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (chunk.startsWith('--')) break;
+      const trimmedChunk = chunk.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+      const { headers, body } = splitHeaderAndBody(trimmedChunk);
+      parts.push(...collectMimeParts(headers, body, depth + 1));
+    }
+    return parts;
+  }
+
+  return [
+    {
+      contentType: meta.contentType,
+      charset: meta.charset,
+      encoding: meta.encoding,
+      body: bodyText,
+    },
+  ];
+}
+
+function decodeMimePartBody(part) {
+  if (part.encoding === 'base64') {
+    const buf = Buffer.from(part.body.replace(/\s+/g, ''), 'base64');
+    return decodeBytesWithCharset(buf, part.charset);
+  }
+  if (part.encoding === 'quoted-printable') {
+    return decodeQuotedPrintable(part.body, part.charset);
+  }
+  return decodeBytesWithCharset(Buffer.from(part.body, 'latin1'), part.charset);
+}
+
+export function extractPlainPreview(rawSource, maxLen = 400) {
+  if (!rawSource) return '';
+  const text = Buffer.isBuffer(rawSource) ? rawSource.toString('latin1') : String(rawSource);
+  const { headers, body } = splitHeaderAndBody(text);
+  const parts = collectMimeParts(headers, body);
+
+  const selectedPart =
+    parts.find((p) => p.contentType === 'text/plain' && p.body.trim().length > 0) ??
+    parts.find((p) => p.contentType === 'text/html' && p.body.trim().length > 0) ??
+    parts[0];
+
+  const decoded = selectedPart ? decodeMimePartBody(selectedPart) : '';
+  const cleaned = decoded
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return '(Sin texto legible)';
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
+}
+
+export function validateDraftMatch(draftData, overrides) {
+  if (overrides.to !== undefined && String(overrides.to).trim() !== draftData.to) {
+    return 'El parámetro --to no coincide con el borrador guardado.';
+  }
+  if (overrides.subject !== undefined && String(overrides.subject).trim() !== draftData.subject) {
+    return 'El parámetro --subject no coincide con el borrador guardado.';
+  }
+  if (overrides.body !== undefined && String(overrides.body).trim() !== draftData.body) {
+    return 'El parámetro --body no coincide con el borrador guardado.';
+  }
+  return null;
+}
+
+function readWindowsCredential(targetName = 'CentinelaGmail') {
+  if (process.platform !== 'win32') return null;
+
+  const psScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class CentinelaWinCred {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL {
+        public uint Flags;
+        public uint Type;
+        public string TargetName;
+        public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias;
+        public string UserName;
+    }
+
+    [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredRead(string target, uint type, uint reservedFlag, out IntPtr credentialPtr);
+
+    [DllImport("advapi32.dll", EntryPoint = "CredFree", SetLastError = true)]
+    private static extern void CredFree(IntPtr cred);
+
+    public static string[] ReadGeneric(string target) {
+        IntPtr credPtr;
+        if (!CredRead(target, 1, 0, out credPtr)) return null;
+        try {
+            CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(credPtr, typeof(CREDENTIAL));
+            string pass = cred.CredentialBlob != IntPtr.Zero && cred.CredentialBlobSize > 0
+                ? Marshal.PtrToStringUni(cred.CredentialBlob, (int)(cred.CredentialBlobSize / 2))
+                : "";
+            return new string[] { cred.UserName ?? "", pass ?? "" };
+        } finally {
+            CredFree(credPtr);
+        }
+    }
+}
+"@
+$res = [CentinelaWinCred]::ReadGeneric('${targetName.replace(/'/g, "''")}')
+if ($null -eq $res) {
+    '{}'
+} else {
+    @{ user = $res[0]; pass = $res[1] } | ConvertTo-Json -Compress
+}
+`;
+
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  try {
+    const stdout = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { encoding: 'utf8', timeout: 15_000 },
+    ).trim();
+    if (!stdout) return null;
+    const parsed = JSON.parse(stdout);
+    if (parsed && typeof parsed === 'object') {
+      return {
+        user: String(parsed.user || '').trim(),
+        pass: String(parsed.pass || '').replace(/\s+/g, '').trim(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function getCredentials() {
+  let user = (process.env.GMAIL_USER || '').trim();
+  let pass = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '').trim();
+
+  if ((!user || !pass) && process.platform === 'win32') {
+    const winCred = readWindowsCredential('CentinelaGmail');
+    if (winCred) {
+      if (!user) user = winCred.user;
+      if (!pass) pass = winCred.pass;
+    }
+  }
+
+  if (!user || !pass) {
+    throw new Error(
+      'Faltan credenciales Gmail. Define GMAIL_USER y GMAIL_APP_PASSWORD o ejecuta scripts/set-gmail-cred.ps1 en Windows.',
+    );
+  }
   return { user, pass };
 }
 
-// Ejecutar comando IMAP con curl
-function imapCommand(command) {
+async function withImapClient(fn) {
   const { user, pass } = getCredentials();
-  if (!user || !pass) {
-    return { error: 'Faltan credenciales GMAIL_USER/GMAIL_APP_PASSWORD' };
-  }
-  
-  // Construir el comando IMAP
-  // Usar curl con protocolo IMAPS
-  const imapUrl = `imaps://${user}:${pass}@${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}`;
-  
+  const client = new ImapFlow({
+    host: 'imap.gmail.com',
+    port: 993,
+    secure: true,
+    auth: { user, pass },
+    logger: false,
+  });
+  await client.connect();
   try {
-    // Usar curl para buscar correos
-    // Para listar correos importantes: curl -s "USER user PASS pass SEARCH is:important"
-    // Pero curl no mantiene estado fácilmente, así que usaremos búsquedas RAW
-    
-    let cmd = '';
-    if (command.includes('search')) {
-      // Extraer el query de búsqueda
-      const queryMatch = command.match(/search\s+(.+)/i);
-      const query = queryMatch ? queryMatch[1].trim() : 'is:important';
-      cmd = `curl -s -m 15 "imaps://${user}:${pass}@${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}/?subscribe" 2>/dev/null | head -30`;
-    } else {
-      cmd = `curl -s -m 15 "imaps://${user}:${pass}@${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}/" 2>/dev/null | head -30`;
-    }
-    
-    const output = execSync(cmd, { encoding: 'utf8', timeout: 30000 });
-    return { output, raw: true };
-  } catch (e) {
-    return { error: e.message };
+    return await fn(client);
+  } finally {
+    await client.logout().catch(() => {});
   }
 }
 
-// Ejecutar comando SMTP (enviar correo)
-function sendSmtp(mailOptions) {
-  const { user, pass } = getCredentials();
-  if (!user || !pass) {
-    return { error: 'Faltan credenciales' };
-  }
-  
-  // Construir mensaje de correo en formato RFC822
-  const message = [
-    `From: ${mailOptions.from || user}`,
-    `To: ${mailOptions.to}`,
-    `Subject: ${mailOptions.subject}`,
-    `Content-Type: text/plain; charset="utf-8"`,
-    '',
-    mailOptions.body
-  ].join('\r\n');
-  
-  try {
-    // Usar curl para enviar via SMTP
-    const cmd = `curl -s --url "smtps://${user}:${pass}@${DEFAULT_SMTP_HOST}:${DEFAULT_SMTP_PORT}" \
-      --mail-from "${mailOptions.from || user}" \
-      --mail-to "${mailOptions.to}" \
-      --upload-file <(echo '${message.replace(/'/g, "''")}') \
-      2>&1`;
-    const output = execSync(cmd, { timeout: 30000 });
-    return { output, sent: true };
-  } catch (e) {
-    return { error: e.message };
-  }
+async function resolveTrashPath(client) {
+  const mailboxes = await client.list();
+  const trashBox =
+    mailboxes.find((m) => m.specialUse === '\\Trash') ??
+    mailboxes.find((m) => /papelera|trash/i.test(m.path));
+  return trashBox?.path || '[Gmail]/Papelera';
 }
 
-// Comandos disponibles
-const args = process.argv.slice(2);
-const cmd = args[0]?.toLowerCase();
+function buildSearchCriteria(query) {
+  const q = String(query || '').trim();
+  if (!q) return { all: true };
+  if (/^(?:is|in|has|label|from|to|subject):/i.test(q)) {
+    return { gmailraw: q };
+  }
+  return { or: [{ subject: q }, { from: q }, { body: q }] };
+}
 
-try {
-  switch (cmd) {
-    case 'list': {
-      // list [--query "búsqueda"] [--max número]
-      const queryArg = args.find((a, i) => a === '--query' && args[i+1]) && args[args.indexOf('--query')+1];
-      const maxArg = args.find((a, i) => a === '--max' && args[i+1]) && args[args.indexOf('--max')+1];
-      const max = maxArg ? parseInt(maxArg) : 20;
-      const query = queryArg || 'is:important';
-      
-      const result = imapCommand(`search ${query}`);
-      
-      if (result.error) {
-        console.error('Error en list:', result.error);
-        process.exit(1);
+async function handleList(options) {
+  const query = typeof options.query === 'string' ? options.query.trim() : '';
+  const maxRaw = Number(options.max ?? 20);
+  const max = Number.isFinite(maxRaw) ? Math.min(Math.max(Math.trunc(maxRaw), 1), 100) : 20;
+
+  const emails = await withImapClient(async (client) => {
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const uids = (await client.search(buildSearchCriteria(query), { uid: true })) || [];
+      const recentUids = [...uids].sort((a, b) => b - a).slice(0, max);
+      if (recentUids.length === 0) return [];
+
+      const items = [];
+      for await (const msg of client.fetch(recentUids, { envelope: true, flags: true, labels: true }, { uid: true })) {
+        items.push({
+          uid: msg.uid,
+          from: msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido',
+          subject: msg.envelope?.subject || '(sin asunto)',
+          date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : null,
+          flags: Array.from(msg.flags || []),
+          labels: Array.from(msg.labels || []),
+        });
       }
-      
-      // Parsear salida curl - formatear como JSON
-      // Por simplicidad, devolveríamos la salida crudo y el usuario lo parsearía
-      // O podríamos hacer un parseo básico
-      console.log('=== OUTPUT CURL ===');
-      console.log(result.output || 'sin salida');
-      break;
+      items.sort((a, b) => b.uid - a.uid);
+      return items;
+    } finally {
+      lock.release();
     }
-    
-    case 'read': {
-      const uidArg = args.find((a, i) => a === '--uid' && args[i+1]);
-      const uid = uidArg ? args[args.indexOf('--uid')+1] : '1';
-      
-      const result = imapCommand(`uid fetch ${uid} (RFC822)`);
-      
-      if (result.error) {
-        console.error('Error en read:', result.error);
-        process.exit(1);
-      }
-      
-      console.log('=== EMAIL UID ', uid, ' ===');
-      console.log(result.output || 'sin salida');
-      break;
+  });
+
+  console.log(JSON.stringify({ count: emails.length, emails }, null, 2));
+}
+
+async function handleRead(options) {
+  if (!isValidPositiveUid(options.uid)) {
+    console.error('Error: --uid debe ser un número entero positivo.');
+    process.exit(1);
+  }
+  const uid = Number(options.uid);
+
+  const email = await withImapClient(async (client) => {
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const msg = await client.fetchOne(
+        String(uid),
+        { envelope: true, flags: true, labels: true, source: true },
+        { uid: true },
+      );
+      if (!msg) return null;
+      return {
+        uid: msg.uid,
+        from: msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido',
+        date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : null,
+        subject: msg.envelope?.subject || '(sin asunto)',
+        flags: Array.from(msg.flags || []),
+        labels: Array.from(msg.labels || []),
+        preview: extractPlainPreview(msg.source, 600),
+      };
+    } finally {
+      lock.release();
     }
-    
-    case 'important': {
-      const uidArg = args.find((a, i) => a === '--uid' && args[i+1]);
-      const uid = uidArg ? args[args.indexOf('--uid')+1] : '1';
-      const action = args.find((a, i) => a === '--on' || a === '--off');
-      
-      if (!uid || !action) {
-        console.error('Uso: important --uid <n> --on | important --uid <n> --off');
-        process.exit(1);
+  });
+
+  if (!email) {
+    console.error(`Error: no se encontró ningún correo con UID ${uid}.`);
+    process.exit(1);
+  }
+
+  console.log(JSON.stringify(email, null, 2));
+}
+
+async function handleFlagToggle(kind, options) {
+  if (!isValidPositiveUid(options.uid)) {
+    console.error('Error: --uid debe ser un número entero positivo.');
+    process.exit(1);
+  }
+  const hasOn = options.on === true;
+  const hasOff = options.off === true;
+  if (hasOn === hasOff) {
+    console.error(`Uso: ${kind} --uid <n> (--on|--off)`);
+    process.exit(1);
+  }
+
+  const uid = Number(options.uid);
+  const enable = hasOn;
+
+  const result = await withImapClient(async (client) => {
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const msg = await client.fetchOne(String(uid), { envelope: true }, { uid: true });
+      const subject = msg ? msg.envelope?.subject || '(sin asunto)' : '(desconocido)';
+      if (!msg) {
+        throw new Error(`No se encontró ningún correo con UID ${uid}.`);
       }
-      
-      const onOff = action === '--on' ? '+' : '-';
-      const result = imapCommand(`STORE ${uid} +FLAGS (\\Important)`);
-      
-      if (result.error) {
-        console.error('Error en important:', result.error);
-        process.exit(1);
+
+      if (kind === 'star') {
+        const ok = enable
+          ? await client.messageFlagsAdd([uid], ['\\Flagged'], { uid: true })
+          : await client.messageFlagsRemove([uid], ['\\Flagged'], { uid: true });
+        return { ok, subject };
       }
-      
-      logAudit('important', uid, 'subject_placeholder', result.output || 'ok');
-      console.log(`Correo ${uid} marcado como importante: ${result.output || 'ok'}`);
-      break;
+
+      // kind === 'important'
+      const storeOpts = client.capabilities.has('X-GM-EXT-1')
+        ? { uid: true, useLabels: true }
+        : { uid: true };
+      const ok = enable
+        ? await client.messageFlagsAdd([uid], ['\\Important'], storeOpts)
+        : await client.messageFlagsRemove([uid], ['\\Important'], storeOpts);
+      return { ok, subject };
+    } finally {
+      lock.release();
     }
-    
-    case 'star': {
-      const uidArg = args.find((a, i) => a === '--uid' && args[i+1]);
-      const uid = uidArg ? args[args.indexOf('--uid')+1] : '1';
-      const action = args.find((a, i) => a === '--on' || a === '--off');
-      
-      if (!uid || !action) {
-        console.error('Uso: star --uid <n> --on | star --uid <n> --off');
-        process.exit(1);
+  });
+
+  const actionLabel = `${kind}:${enable ? 'on' : 'off'}`;
+  logAudit(actionLabel, uid, result.subject, result.ok ? 'ok' : 'rejected');
+  if (!result.ok) {
+    console.error(`Error: el servidor rechazó actualizar ${kind} para UID ${uid}.`);
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ ok: true, uid, operation: actionLabel, subject: result.subject }, null, 2));
+}
+
+async function handleTrash(options) {
+  if (!isValidPositiveUid(options.uid)) {
+    console.error('Error: --uid debe ser un número entero positivo.');
+    process.exit(1);
+  }
+  const uid = Number(options.uid);
+  const force = options.force === true;
+
+  const outcome = await withImapClient(async (client) => {
+    const trashPath = await resolveTrashPath(client);
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const msg = await client.fetchOne(String(uid), { envelope: true, flags: true, labels: true }, { uid: true });
+      if (!msg) {
+        return { status: 'not_found' };
       }
-      
-      const onOff = action === '--on' ? '+' : '-';
-      const result = imapCommand(`STORE ${uid} +FLAGS (\\Flagged)`);
-      
-      if (result.error) {
-        console.error('Error en star:', result.error);
-        process.exit(1);
+
+      const subject = msg.envelope?.subject || '(sin asunto)';
+      const isStarred = msg.flags?.has('\\Flagged') ?? false;
+      const isImportant =
+        (msg.labels?.has('\\Important') ||
+          msg.labels?.has('Important') ||
+          msg.flags?.has('\\Important')) ??
+        false;
+
+      if (!force && (isStarred || isImportant)) {
+        const reasons = [];
+        if (isStarred) reasons.push('estrella (\\Flagged)');
+        if (isImportant) reasons.push('importante (\\Important)');
+        return { status: 'protected', subject, reasons };
       }
-      
-      logAudit('star', uid, 'subject_placeholder', result.output || 'ok');
-      console.log(`Correo ${uid} marcado como estrella: ${result.output || 'ok'}`);
-      break;
+
+      const moveRes = await client.messageMove([uid], trashPath, { uid: true });
+      return { status: 'moved', subject, trashPath, moved: Boolean(moveRes) };
+    } finally {
+      lock.release();
     }
-    
-    case 'trash': {
-      const uidArg = args.find((a, i) => a === '--uid' && args[i+1]);
-      const forceArg = args.find((a, i) => a === '--force');
-      const uid = uidArg ? args[args.indexOf('--uid')+1] : '1';
-      const force = !!forceArg;
-      
-      // Construir imapUrl para usar en los comandos COPY
-      const { user, pass } = getCredentials();
-      const imapUrl = `imaps://${user}:${pass}@${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}`;
-      
-      // PRIMERO: Verificar si el correo está marcado como importante o estrella
-      // Fetch the email to check flags
-      const fetchResult = imapCommand(`uid fetch ${uid} (ENVELOPE BODY.PEEK[TEXT])`);
-      
-      let blocked = false;
-      let blockReason = '';
-      
-      if (!force) {
-        // Verificar flags importante/estrella en la respuesta IMAP
-        // El patrón "\\Important" o "\\Flagged" en la respuesta indica que está protegido
-        if (fetchResult.output && (fetchResult.output.includes('\\Important') || fetchResult.output.includes('\\Flagged'))) {
-          blocked = true;
-          blockReason = "correo marcado como importante/estrella";
-        }
-      }
-      
-      if (blocked && !force) {
-        console.error(`Error: ${blockReason}`);
-        console.error(`Use --force to override if you really want to delete this protected email.`);
-        process.exit(3);
-      }
-      
-      // Mover a papelera usando curl IMAP
-      const trashCmd = `curl -s -m 15 -u "${user}:${pass}" -X STORE -u "${user}:${pass}" "imaps://${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}/" 2>/dev/null`;
-      
-      // Usar approach diferente: copiar a la papelera
-      const copyCmd = `curl -s -m 15 -u "${user}:${pass}" -X COPY "${imapUrl}/INBOX" "[Gmail]/Trash" 2>/dev/null`;
-      
-      try {
-        const output = execSync(copyCmd, { timeout: 30000 });
-        logAudit('trash', uid, 'subject_placeholder', 'moved_to_trash');
-        console.log(`Correo ${uid} movido a papelera. Salida: ${output}`);
-      } catch (e) {
-        console.error('Error moviendo a papelera:', e.message);
-        process.exit(1);
-      }
-      break;
-    }
-    
-    case 'draft': {
-      const toArg = args.find((a, i) => a === '--to' && args[i+1]);
-      const subjectArg = args.find((a, i) => a === '--subject' && args[i+1]);
-      const bodyArg = args.find((a, i) => a === '--body' && args[i+1]);
-      
-      const to = toArg ? args[args.indexOf('--to')+1] : 'usuario@gmail.com';
-      const subject = subjectArg ? args[args.indexOf('--subject')+1] : 'Asunto';
-      const body = bodyArg ? args[args.indexOf('--body')+1] : 'Cuerpo del correo';
-      
-      // Generar token de confirmación (UUID v4 simplificado + expiry)
-      const token = Buffer.from(`${Date.now()}:${Math.random()}`).toString('base64');
-      const tokenExpiry = Date.now() + 1000 * 60 * 10; // 10 minutos
-      
-      // Guardar el token y los datos del borrador en un archivo temporal
-      const draftData = {
+  });
+
+  if (outcome.status === 'not_found') {
+    console.error(`Error: no se encontró ningún correo con UID ${uid}.`);
+    process.exit(1);
+  }
+
+  if (outcome.status === 'protected') {
+    console.error(
+      `Error: correo protegido (${outcome.reasons.join(' y ')}). Usa --force si deseas moverlo a la papelera de todas formas.`,
+    );
+    process.exit(3);
+  }
+
+  logAudit('trash', uid, outcome.subject, `moved_to:${outcome.trashPath}`);
+  console.log(
+    JSON.stringify(
+      { ok: true, uid, subject: outcome.subject, trashPath: outcome.trashPath },
+      null,
+      2,
+    ),
+  );
+}
+
+function handleDraft(options) {
+  const to = typeof options.to === 'string' ? options.to.trim() : '';
+  const subject = typeof options.subject === 'string' ? options.subject.trim() : '';
+  const body = typeof options.body === 'string' ? options.body.trim() : '';
+
+  if (!to || !EMAIL_REGEX.test(to)) {
+    console.error('Error: --to debe ser una dirección de correo válida y no vacía.');
+    process.exit(1);
+  }
+  if (!subject) {
+    console.error('Error: --subject es obligatorio y no puede estar vacío.');
+    process.exit(1);
+  }
+  if (!body) {
+    console.error('Error: --body es obligatorio y no puede estar vacío.');
+    process.exit(1);
+  }
+
+  ensureStorageDirs();
+  const token = randomUUID();
+  const tokenExpiry = Date.now() + 10 * 60 * 1000;
+  const draftData = {
+    to,
+    subject,
+    body,
+    token,
+    tokenExpiry,
+    created: new Date().toISOString(),
+  };
+
+  writeFileSync(DRAFT_FILE, JSON.stringify(draftData, null, 2), 'utf8');
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        token,
+        expiresAt: new Date(tokenExpiry).toISOString(),
         to,
         subject,
-        body,
-        token,
-        tokenExpiry,
-        created: new Date().toISOString()
-      };
-      
-      const draftDir = path.join(path.dirname(new URL(import.meta.url).pathname), 'state');
-      require('fs').mkdirSync(draftDir, { recursive: true });
-      require('fs').writeFileSync(path.join(draftDir, 'draft.json'), JSON.stringify(draftData));
-      
-      console.log(`Borrador guardado. Token: ${token}`);
-      console.log(`Token expira en 10 minutos. Usa: send --confirm <token>`);
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+async function handleSend(options) {
+  const confirmToken = typeof options.confirm === 'string' ? options.confirm.trim() : '';
+  if (!confirmToken) {
+    console.error('Error: falta el parámetro --confirm <token>.');
+    process.exit(4);
+  }
+
+  if (!existsSync(DRAFT_FILE)) {
+    console.error('Error: no hay borrador previo. Ejecuta primero el comando `draft`.');
+    process.exit(1);
+  }
+
+  let draftData;
+  try {
+    draftData = JSON.parse(readFileSync(DRAFT_FILE, 'utf8'));
+  } catch (err) {
+    console.error('Error leyendo borrador:', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+
+  if (!draftData || draftData.token !== confirmToken) {
+    console.error('Error: token de confirmación inválido.');
+    process.exit(4);
+  }
+
+  if (Date.now() > Number(draftData.tokenExpiry || 0)) {
+    console.error('Error: token expirado (validez de 10 minutos). Genera un nuevo borrador con `draft`.');
+    process.exit(4);
+  }
+
+  const mismatchError = validateDraftMatch(draftData, {
+    to: options.to === true ? '' : options.to,
+    subject: options.subject === true ? '' : options.subject,
+    body: options.body === true ? '' : options.body,
+  });
+  if (mismatchError) {
+    console.error(`Error: ${mismatchError}`);
+    process.exit(4);
+  }
+
+  const { user, pass } = getCredentials();
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user, pass },
+  });
+
+  let info;
+  try {
+    info = await transporter.sendMail({
+      from: user,
+      to: draftData.to,
+      subject: draftData.subject,
+      text: draftData.body,
+    });
+  } finally {
+    transporter.close();
+  }
+
+  try {
+    unlinkSync(DRAFT_FILE);
+  } catch {
+    // Ignorar si ya fue eliminado
+  }
+
+  logAudit('send', 'N/A', draftData.subject, `sent:${info?.messageId || 'ok'}`);
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        to: draftData.to,
+        subject: draftData.subject,
+        messageId: info?.messageId || null,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+function printUsage() {
+  console.error('Comandos disponibles: list, read, important, star, trash, draft, send');
+  console.error('Ejemplos:');
+  console.error('  node scripts/gmail.mjs list --query "is:important" --max 10');
+  console.error('  node scripts/gmail.mjs read --uid 123');
+  console.error('  node scripts/gmail.mjs important --uid 123 --on');
+  console.error('  node scripts/gmail.mjs star --uid 123 --off');
+  console.error('  node scripts/gmail.mjs trash --uid 123 [--force]');
+  console.error('  node scripts/gmail.mjs draft --to usuario@gmail.com --subject "Hola" --body "Texto"');
+  console.error('  node scripts/gmail.mjs send --confirm <token>');
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const { command, options } = parseCliArgs(argv);
+
+  switch (command) {
+    case 'list':
+      await handleList(options);
       break;
-    }
-    
-    case 'send': {
-      const toArg = args.find((a, i) => a === '--to' && args[i+1]);
-      const subjectArg = args.find((a, i) => a === '--subject' && args[i+1]);
-      const bodyArg = args.find((a, i) => a === '--body' && args[i+1]);
-      const confirmArg = args.find((a, i) => a === '--confirm' && args[i+1]);
-      
-      const to = toArg ? args[args.indexOf('--to')+1] : '';
-      const subject = subjectArg ? args[args.indexOf('--subject')+1] : '';
-      const body = bodyArg ? args[args.indexOf('--body')+1] : '';
-      const confirmToken = confirmArg ? args[args.indexOf('--confirm')+1] : '';
-      
-      // Verificar token
-      if (!confirmToken) {
-        console.error('Error: faltando parámetro --confirm <token>');
-        console.error('Uso: send --to <dir> --subject <asunto> --body <texto> --confirm <token>');
-        process.exit(4);
-      }
-      
-      // Leer draft anterior para verificar token
-      const draftDir = path.join(path.dirname(new URL(import.meta.url).pathname), 'state');
-      let draftData;
-      try {
-        const draftFile = path.join(draftDir, 'draft.json');
-        if (require('fs').existsSync(draftFile)) {
-          draftData = JSON.parse(require('fs').readFileSync(draftFile, 'utf8'));
-        } else {
-          console.error('Error: no hay borrador previo. Usa `draft` primero.');
-          process.exit(1);
-        }
-      } catch (e) {
-        console.error('Error leyendo borrador:', e.message);
-        process.exit(1);
-      }
-      
-      // Verificar que el token sea válido y no haya expirado
-      if (draftData.token !== confirmToken) {
-        console.error('Error: token de confirmación inválido');
-        process.exit(4);
-      }
-      
-      const expiry = draftData.tokenExpiry ? new Date(draftData.tokenExpiry) : new Date(0);
-      if (new Date() > expiry) {
-        console.error('Error: token expirado (tiene 10 minutos). Genera un nuevo borrador con `draft`');
-        process.exit(4);
-      }
-      
-      // Enviar el correo via SMTP
-      const result = sendSmtp({ to, subject, body });
-      
-      if (result.error) {
-        console.error('Error enviando correo:', result.error);
-        process.exit(1);
-      }
-      
-      console.log(`Correo enviado exitosamente! Message-ID: ${result.output || 'desconocido'}`);
-      
-      // Limpiar borrador después de enviar
-      try { require('fs').unlinkSync(path.join(draftDir, 'draft.json')); } catch {}
+    case 'read':
+      await handleRead(options);
       break;
-    }
-    
+    case 'important':
+      await handleFlagToggle('important', options);
+      break;
+    case 'star':
+      await handleFlagToggle('star', options);
+      break;
+    case 'trash':
+      await handleTrash(options);
+      break;
+    case 'draft':
+      handleDraft(options);
+      break;
+    case 'send':
+      await handleSend(options);
+      break;
     default:
-      console.error('Comando desconocido. Comandos disponibles: list, read, important, star, trash, draft, send');
-      console.error('Ejemplos:');
-      console.error('  node gmail.mjs list --query "is:important"');
-      console.error('  node gmail.mjs important --uid 5 --on');
-      console.error('  node gmail.mjs trash --uid 3');
-      console.error('  node gmail.mjs draft --to usuario@gmail.com --subject "Hola" --body "Cuerpo"');
-      console.error('  node gmail.mjs send --to usuario@gmail.com --subject "Re:" --body "Cuerpo" --confirm <token>');
+      printUsage();
       process.exit(1);
   }
-} catch (e) {
-  console.error('Error inesperado:', e.message);
-  process.exit(1);
+}
+
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  main().catch((err) => {
+    console.error('Error inesperado:', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
 }

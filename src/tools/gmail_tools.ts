@@ -23,7 +23,48 @@ function createImapClient(user: string, pass: string): ImapFlow {
   });
 }
 
-function decodeQuotedPrintable(input: string): string {
+async function withImapClient<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
+  const { user, pass } = getGmailCredentials();
+  const client = createImapClient(user, pass);
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}
+
+async function resolveTrashPath(client: ImapFlow): Promise<string> {
+  const mailboxes = await client.list();
+  const trashBox =
+    mailboxes.find((m) => m.specialUse === '\\Trash') ??
+    mailboxes.find((m) => /papelera|trash/i.test(m.path));
+  return trashBox?.path || '[Gmail]/Papelera';
+}
+
+function sanitizeTelegramError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/\/bot[^/\s]+/g, '/bot[REDACTED]');
+}
+
+function normalizeCharset(charset?: string): string {
+  const cleaned = (charset || 'utf-8').trim().replace(/^["']|["']$/g, '').toLowerCase();
+  if (cleaned === 'latin1' || cleaned === 'iso_8859-1' || cleaned === 'iso-8859-1') return 'iso-8859-1';
+  if (cleaned === 'cp1252' || cleaned === 'windows-1252') return 'windows-1252';
+  if (cleaned === 'utf8' || cleaned === 'utf-8') return 'utf-8';
+  return cleaned || 'utf-8';
+}
+
+function decodeBytesWithCharset(bytes: Uint8Array, charset = 'utf-8'): string {
+  const norm = normalizeCharset(charset);
+  try {
+    return new TextDecoder(norm).decode(bytes);
+  } catch {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+}
+
+export function decodeQuotedPrintable(input: string, charset = 'utf-8'): string {
   const unwrapped = input.replace(/=\r?\n/g, '');
   const bytes: number[] = [];
   for (let i = 0; i < unwrapped.length; i++) {
@@ -39,27 +80,102 @@ function decodeQuotedPrintable(input: string): string {
       }
     }
   }
-  return Buffer.from(bytes).toString('utf8');
+  return decodeBytesWithCharset(Uint8Array.from(bytes), charset);
 }
 
-function extractPlainPreview(rawSource: Buffer | undefined): string {
-  if (!rawSource) return '';
-  const text = rawSource.toString('utf8');
-  const bodyIdx = text.search(/\r?\n\r?\n/);
-  let body = bodyIdx >= 0 ? text.slice(bodyIdx + 2) : text;
+interface MimePart {
+  contentType: string;
+  charset: string;
+  encoding: string;
+  body: string;
+}
 
-  // Intentar extraer la parte text/plain si es multipart
-  const plainMatch = body.match(/Content-Type:\s*text\/plain[^\r\n]*[\s\S]*?\r?\n\r?\n([\s\S]*?)(?=\r?\n--[^\r\n]+|$)/i);
-  if (plainMatch && plainMatch[1]) {
-    const headerBlock = body.slice(Math.max(0, (plainMatch.index ?? 0)), (plainMatch.index ?? 0) + 300);
-    body = /base64/i.test(headerBlock)
-      ? Buffer.from(plainMatch[1].replace(/\s+/g, ''), 'base64').toString('utf8')
-      : decodeQuotedPrintable(plainMatch[1]);
-  } else {
-    body = decodeQuotedPrintable(body);
+function splitHeaderAndBody(rawPart: string): { headers: string; body: string } {
+  const match = rawPart.match(/\r?\n\r?\n/);
+  if (!match || match.index === undefined) {
+    return { headers: '', body: rawPart };
+  }
+  return {
+    headers: rawPart.slice(0, match.index),
+    body: rawPart.slice(match.index + match[0].length),
+  };
+}
+
+function parseMimeHeaders(headerBlock: string): {
+  contentType: string;
+  charset: string;
+  encoding: string;
+  boundary?: string;
+} {
+  const unfolded = headerBlock.replace(/\r?\n[ \t]+/g, ' ');
+  const ctMatch = unfolded.match(/^Content-Type:\s*([^\r\n]+)/im);
+  const ctValue = ctMatch ? ctMatch[1] : '';
+  const mimeTypeMatch = ctValue.match(/^\s*([^;\s]+)/i);
+  const contentType = mimeTypeMatch ? mimeTypeMatch[1].toLowerCase() : 'text/plain';
+  const charsetMatch = ctValue.match(/charset\s*=\s*"?([^";\s]+)"?/i);
+  const charset = charsetMatch ? charsetMatch[1] : 'utf-8';
+  const boundaryMatch = ctValue.match(/boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = boundaryMatch ? (boundaryMatch[1] ?? boundaryMatch[2]) : undefined;
+  const cteMatch = unfolded.match(/^Content-Transfer-Encoding:\s*([^\r\n;]+)/im);
+  const encoding = cteMatch ? cteMatch[1].trim().toLowerCase() : '7bit';
+  return { contentType, charset, encoding, boundary };
+}
+
+function collectMimeParts(headersText: string, bodyText: string, depth = 0): MimePart[] {
+  if (depth > 8) return [];
+  const meta = parseMimeHeaders(headersText);
+
+  if (meta.contentType.startsWith('multipart/') && meta.boundary) {
+    const marker = `--${meta.boundary}`;
+    const chunks = bodyText.split(marker);
+    const parts: MimePart[] = [];
+    // Ignorar el preámbulo (índice 0) y detenerse en el epílogo (--boundary--)
+    for (let i = 1; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (chunk.startsWith('--')) break;
+      const trimmedChunk = chunk.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+      const { headers, body } = splitHeaderAndBody(trimmedChunk);
+      parts.push(...collectMimeParts(headers, body, depth + 1));
+    }
+    return parts;
   }
 
-  const cleaned = body
+  return [
+    {
+      contentType: meta.contentType,
+      charset: meta.charset,
+      encoding: meta.encoding,
+      body: bodyText,
+    },
+  ];
+}
+
+function decodeMimePartBody(part: MimePart): string {
+  if (part.encoding === 'base64') {
+    const buf = Buffer.from(part.body.replace(/\s+/g, ''), 'base64');
+    return decodeBytesWithCharset(buf, part.charset);
+  }
+  if (part.encoding === 'quoted-printable') {
+    return decodeQuotedPrintable(part.body, part.charset);
+  }
+  const rawBytes = Buffer.from(part.body, 'latin1');
+  return decodeBytesWithCharset(rawBytes, part.charset);
+}
+
+export function extractPlainPreview(rawSource: Buffer | undefined): string {
+  if (!rawSource) return '';
+  const text = rawSource.toString('latin1');
+  const { headers, body } = splitHeaderAndBody(text);
+  const parts = collectMimeParts(headers, body);
+
+  const selectedPart =
+    parts.find((p) => p.contentType === 'text/plain' && p.body.trim().length > 0) ??
+    parts.find((p) => p.contentType === 'text/html' && p.body.trim().length > 0) ??
+    parts[0];
+
+  const decoded = selectedPart ? decodeMimePartBody(selectedPart) : '';
+
+  const cleaned = decoded
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
@@ -73,6 +189,7 @@ function extractPlainPreview(rawSource: Buffer | undefined): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -131,6 +248,8 @@ function formatByUrgency(
   return sections.join('\n\n');
 }
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 /** Revisa si hay correos nuevos sin leer y envía un aviso organizado por urgencia a Telegram. */
 export async function checkNewUnreadEmailsAndNotify(
   memory: ReturnType<typeof getMemoryStore>,
@@ -140,53 +259,55 @@ export async function checkNewUnreadEmailsAndNotify(
   if (!targetUserId) return;
 
   try {
-    const { user, pass } = getGmailCredentials();
-    const client = createImapClient(user, pass);
-    await client.connect();
+    await withImapClient(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        const uids = (await client.search({ seen: false }, { uid: true })) || [];
+        if (uids.length === 0) return;
 
-    const lock = await client.getMailboxLock('INBOX');
-    try {
-      const uids = (await client.search({ seen: false }, { uid: true })) || [];
-      if (uids.length === 0) return;
+        const lastNotifiedRaw = await memory.getMemory(targetUserId, 'system:lastNotifiedGmailUid');
+        const lastUid = Number(lastNotifiedRaw || 0);
+        const newUids = uids.filter((u) => u > lastUid).sort((a, b) => b - a).slice(0, 10);
+        if (newUids.length === 0) return;
 
-      const lastNotifiedRaw = await memory.getMemory(targetUserId, 'system:lastNotifiedGmailUid');
-      const lastUid = Number(lastNotifiedRaw || 0);
-      const newUids = uids.filter((u) => u > lastUid).slice(-10);
-      if (newUids.length === 0) return;
+        const items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }> = [];
+        for await (const msg of client.fetch(newUids, { envelope: true, source: true }, { uid: true })) {
+          const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
+          const subject = msg.envelope?.subject || '(sin asunto)';
+          const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
+          const preview = extractPlainPreview(msg.source);
+          items.push({
+            uid: msg.uid,
+            from,
+            subject,
+            date,
+            preview,
+            urgency: classifyUrgency(subject, preview, from),
+          });
+        }
 
-      const items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }> = [];
-      for await (const msg of client.fetch(newUids, { envelope: true, source: true }, { uid: true })) {
-        const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
-        const subject = msg.envelope?.subject || '(sin asunto)';
-        const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
-        const preview = extractPlainPreview(msg.source);
-        items.push({
-          uid: msg.uid,
-          from,
-          subject,
-          date,
-          preview,
-          urgency: classifyUrgency(subject, preview, from),
+        if (items.length === 0) return;
+        items.sort((a, b) => b.uid - a.uid);
+
+        const text = `📬 ¡Épale, Luis Guillermo! Tienes ${items.length} correo(s) nuevo(s) en Gmail, organizados por urgencia:\n\n${formatByUrgency(items)}`.slice(0, 3900);
+        const res = await fetch(`https://api.telegram.org/bot${config.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: targetUserId, text }),
+          signal: AbortSignal.timeout(15_000),
         });
+        if (!res.ok) {
+          throw new Error(`Telegram respondió HTTP ${res.status}`);
+        }
+
+        const maxUid = Math.max(...items.map((i) => i.uid));
+        await memory.setMemory(targetUserId, 'system:lastNotifiedGmailUid', String(maxUid));
+      } finally {
+        lock.release();
       }
-
-      if (items.length === 0) return;
-      const maxUid = Math.max(...items.map((i) => i.uid));
-      await memory.setMemory(targetUserId, 'system:lastNotifiedGmailUid', String(maxUid));
-
-      const text = `📬 ¡Épale, Luis Guillermo! Tienes ${items.length} correo(s) nuevo(s) en Gmail, organizados por urgencia:\n\n${formatByUrgency(items)}`.slice(0, 3900);
-      await fetch(`https://api.telegram.org/bot${config.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: targetUserId, text }),
-        signal: AbortSignal.timeout(15_000),
-      });
-    } finally {
-      lock.release();
-      await client.logout();
-    }
+    });
   } catch (err) {
-    console.warn('[Gmail Monitor] Error al revisar correos nuevos:', err instanceof Error ? err.message : err);
+    console.warn('[Gmail Monitor] Error al revisar correos nuevos:', sanitizeTelegramError(err));
   }
 }
 
@@ -210,49 +331,41 @@ export const gmailTools: ToolDefinition[] = [
     },
     execute: async (args) => {
       try {
-        const { user, pass } = getGmailCredentials();
         const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
-        const client = createImapClient(user, pass);
-        await client.connect();
+        return await withImapClient(async (client) => {
+          const lock = await client.getMailboxLock('INBOX');
+          try {
+            const criteria = args.unreadOnly ? { seen: false } : { all: true };
+            const uids = await client.search(criteria, { uid: true });
+            const recentUids = [...(uids || [])].sort((a, b) => b - a).slice(0, limit);
 
-        // Detectar dinámicamente la ruta real de la papelera (ej. [Gmail]/Papelera o [Gmail]/Trash)
-        const mailboxes = await client.list();
-        const trashBox = mailboxes.find((m) => m.specialUse === '\\Trash')
-          ?? mailboxes.find((m) => /papelera|trash/i.test(m.path));
-        const trashPath = trashBox?.path || '[Gmail]/Papelera';
+            if (recentUids.length === 0) {
+              return args.unreadOnly
+                ? '📭 No tienes correos sin leer en tu bandeja de entrada.'
+                : '📭 La bandeja de entrada está vacía.';
+            }
 
-        const lock = await client.getMailboxLock('INBOX');
-        try {
-          const criteria = args.unreadOnly ? { seen: false } : { all: true };
-          const uids = await client.search(criteria, { uid: true });
-          const recentUids = (uids || []).slice(-limit).reverse();
-
-          if (recentUids.length === 0) {
-            return args.unreadOnly
-              ? '📭 No tienes correos sin leer en tu bandeja de entrada.'
-              : '📭 La bandeja de entrada está vacía.';
+            const items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }> = [];
+            for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
+              const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
+              const subject = msg.envelope?.subject || '(sin asunto)';
+              const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
+              const preview = extractPlainPreview(msg.source);
+              items.push({
+                uid: msg.uid,
+                from,
+                subject,
+                date,
+                preview,
+                urgency: classifyUrgency(subject, preview, from),
+              });
+            }
+            items.sort((a, b) => b.uid - a.uid);
+            return formatByUrgency(items);
+          } finally {
+            lock.release();
           }
-
-          const items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }> = [];
-          for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
-            const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
-            const subject = msg.envelope?.subject || '(sin asunto)';
-            const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
-            const preview = extractPlainPreview(msg.source);
-            items.push({
-              uid: msg.uid,
-              from,
-              subject,
-              date,
-              preview,
-              urgency: classifyUrgency(subject, preview, from),
-            });
-          }
-          return formatByUrgency(items);
-        } finally {
-          lock.release();
-          await client.logout();
-        }
+        });
       } catch (err: any) {
         return `❌ Error al leer Gmail: ${err.message}`;
       }
@@ -277,42 +390,41 @@ export const gmailTools: ToolDefinition[] = [
     },
     execute: async (args) => {
       try {
-        const { user, pass } = getGmailCredentials();
-        const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
-        const client = createImapClient(user, pass);
-        await client.connect();
-
-        // Detectar dinámicamente la ruta real de la papelera (ej. [Gmail]/Papelera o [Gmail]/Trash)
-        const mailboxes = await client.list();
-        const trashBox = mailboxes.find((m) => m.specialUse === '\\Trash')
-          ?? mailboxes.find((m) => /papelera|trash/i.test(m.path));
-        const trashPath = trashBox?.path || '[Gmail]/Papelera';
-
-        const lock = await client.getMailboxLock('INBOX');
-        try {
-          const q = String(args.query || '').trim();
-          const uids = await client.search(
-            { or: [{ subject: q }, { from: q }, { body: q }] },
-            { uid: true },
-          );
-          const recentUids = (uids || []).slice(-limit).reverse();
-          if (recentUids.length === 0) {
-            return `ℹ️ No se encontraron correos que coincidan con "${q}".`;
-          }
-
-          const lines: string[] = [];
-          for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
-            const from = msg.envelope?.from?.[0]?.address || 'desconocido';
-            const subject = msg.envelope?.subject || '(sin asunto)';
-            const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
-            const preview = extractPlainPreview(msg.source);
-            lines.push(`- De: ${from} | Fecha: ${date} | Asunto: ${subject}\n  Extracto: ${preview}`);
-          }
-          return lines.reverse().join('\n\n');
-        } finally {
-          lock.release();
-          await client.logout();
+        const q = String(args.query || '').trim();
+        if (!q) {
+          return '⚠️ Debes indicar un texto o palabra clave para buscar en Gmail.';
         }
+        const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
+
+        return await withImapClient(async (client) => {
+          const lock = await client.getMailboxLock('INBOX');
+          try {
+            const uids = await client.search(
+              { or: [{ subject: q }, { from: q }, { body: q }] },
+              { uid: true },
+            );
+            const recentUids = [...(uids || [])].sort((a, b) => b - a).slice(0, limit);
+            if (recentUids.length === 0) {
+              return `ℹ️ No se encontraron correos que coincidan con "${q}".`;
+            }
+
+            const results: Array<{ uid: number; line: string }> = [];
+            for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
+              const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
+              const subject = msg.envelope?.subject || '(sin asunto)';
+              const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
+              const preview = extractPlainPreview(msg.source);
+              results.push({
+                uid: msg.uid,
+                line: `- De: ${from} | Fecha: ${date} | Asunto: ${subject}\n  Extracto: ${preview}`,
+              });
+            }
+            results.sort((a, b) => b.uid - a.uid);
+            return results.map((r) => r.line).join('\n\n');
+          } finally {
+            lock.release();
+          }
+        });
       } catch (err: any) {
         return `❌ Error al buscar en Gmail: ${err.message}`;
       }
@@ -344,20 +456,32 @@ export const gmailTools: ToolDefinition[] = [
       try {
         const { user, pass } = getGmailCredentials();
         let targetEmail = String(args.to || '').trim();
+        const subject = String(args.subject || '').trim();
+        const body = String(args.body || '').trim();
 
-        if (!targetEmail.includes('@')) {
+        if (!targetEmail) {
+          return '⚠️ Debes indicar un destinatario (email o nombre de contacto).';
+        }
+        if (!subject) {
+          return '⚠️ El asunto del correo no puede estar vacío.';
+        }
+        if (!body) {
+          return '⚠️ El cuerpo del correo no puede estar vacío.';
+        }
+
+        if (!EMAIL_REGEX.test(targetEmail)) {
           const memory = getMemoryStore();
           const matches = await memory.searchMemory(context.userId, targetEmail);
           let resolved: string | null = null;
           for (const entry of matches) {
             const m = entry.value.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
-            if (m) {
+            if (m && EMAIL_REGEX.test(m[0])) {
               resolved = m[0];
               break;
             }
           }
           if (!resolved) {
-            return `ℹ️ No encontré un correo electrónico guardado para "${args.to}". Pásame el email exacto o guárdalo primero en su ficha.`;
+            return `ℹ️ No encontré un correo electrónico válido guardado para "${args.to}". Pásame el email exacto o guárdalo primero en su ficha.`;
           }
           targetEmail = resolved;
         }
@@ -367,14 +491,18 @@ export const gmailTools: ToolDefinition[] = [
           auth: { user, pass },
         });
 
-        await transporter.sendMail({
-          from: user,
-          to: targetEmail,
-          subject: String(args.subject || '').trim(),
-          text: String(args.body || '').trim(),
-        });
+        try {
+          await transporter.sendMail({
+            from: user,
+            to: targetEmail,
+            subject,
+            text: body,
+          });
+        } finally {
+          transporter.close();
+        }
 
-        return `✅ Correo enviado exitosamente a ${targetEmail} con asunto "${args.subject}".`;
+        return `✅ Correo enviado exitosamente a ${targetEmail} con asunto "${subject}".`;
       } catch (err: any) {
         return `❌ Error al enviar correo por Gmail: ${err.message}`;
       }
@@ -400,85 +528,102 @@ export const gmailTools: ToolDefinition[] = [
     },
     execute: async (args) => {
       try {
-        const { user, pass } = getGmailCredentials();
         const requestedCount = Math.min(Math.max(Number(args.count ?? args.limit) || 1, 1), 200);
         const q = String(args.query || '').trim();
 
-        const client = createImapClient(user, pass);
-        await client.connect();
+        return await withImapClient(async (client) => {
+          const trashPath = await resolveTrashPath(client);
 
-        // Detectar dinámicamente la ruta real de la papelera (ej. [Gmail]/Papelera o [Gmail]/Trash)
-        const mailboxes = await client.list();
-        const trashBox = mailboxes.find((m) => m.specialUse === '\\Trash')
-          ?? mailboxes.find((m) => /papelera|trash/i.test(m.path));
-        const trashPath = trashBox?.path || '[Gmail]/Papelera';
+          const lock = await client.getMailboxLock('INBOX');
+          let deletedCount = 0;
+          let trashUids: number[] = [];
+          const protectedList: string[] = [];
+          try {
+            const criteria = q ? { or: [{ subject: q }, { from: q }, { body: q }] } : { all: true };
+            const uids = (await client.search(criteria, { uid: true })) || [];
+            if (uids.length === 0) {
+              return q
+                ? `ℹ️ No se encontraron correos que coincidan con "${q}".`
+                : 'ℹ️ La bandeja de entrada está vacía.';
+            }
 
-        const lock = await client.getMailboxLock('INBOX');
-        let deletedCount = 0;
-        let trashUids: number[] = [];
-        const protectedList: string[] = [];
-        try {
-          const criteria = q ? { or: [{ subject: q }, { from: q }, { body: q }] } : { all: true };
-          const uids = (await client.search(criteria, { uid: true })) || [];
-          if (uids.length === 0) {
-            return q
-              ? `ℹ️ No se encontraron correos que coincidan con "${q}".`
-              : 'ℹ️ La bandeja de entrada está vacía.';
-          }
+            // Revisar desde los más recientes hacia atrás hasta completar la cantidad exacta pedida
+            const orderedUids = [...uids].sort((a, b) => b - a);
+            const toDelete: number[] = [];
 
-          // Revisar desde los más recientes hacia atrás hasta completar la cantidad exacta pedida
-          const orderedUids = [...uids].reverse();
-          const toDelete: number[] = [];
+            // Procesar en lotes drenando cada stream IMAP completo antes de ordenar y cortar
+            const batchSize = Math.min(orderedUids.length, Math.max(requestedCount * 2, 30));
+            for (let offset = 0; offset < orderedUids.length && toDelete.length < requestedCount; offset += batchSize) {
+              const slice = orderedUids.slice(offset, offset + batchSize);
+              const batchMessages: Array<{
+                uid: number;
+                isStarred: boolean;
+                isImportant: boolean;
+                subject: string;
+              }> = [];
 
-          // Procesar en lotes para no descargar toda la bandeja si solo pidió pocos
-          const batchSize = Math.min(orderedUids.length, Math.max(requestedCount * 2, 30));
-          for (let offset = 0; offset < orderedUids.length && toDelete.length < requestedCount; offset += batchSize) {
-            const slice = orderedUids.slice(offset, offset + batchSize);
-            for await (const msg of client.fetch(slice, { envelope: true, flags: true, labels: true }, { uid: true })) {
-              if (toDelete.length >= requestedCount) break;
-              const isStarred = msg.flags?.has('\\Flagged') ?? false;
-              const isImportant = msg.labels?.has('\\Important') ?? false;
-              const subject = msg.envelope?.subject || '(sin asunto)';
+              for await (const msg of client.fetch(slice, { envelope: true, flags: true, labels: true }, { uid: true })) {
+                const isStarred = msg.flags?.has('\\Flagged') ?? false;
+                const isImportant =
+                  (msg.labels?.has('\\Important') || msg.labels?.has('Important')) ?? false;
+                const subject = msg.envelope?.subject || '(sin asunto)';
+                batchMessages.push({ uid: msg.uid, isStarred, isImportant, subject });
+              }
 
-              if (isStarred || isImportant) {
-                const reason = isStarred && isImportant ? 'estrella e importante' : isStarred ? 'estrella/destacado' : 'importante';
-                protectedList.push(`"${subject}" (${reason})`);
-              } else {
-                toDelete.push(msg.uid);
+              batchMessages.sort((a, b) => b.uid - a.uid);
+
+              for (const msg of batchMessages) {
+                if (toDelete.length >= requestedCount) break;
+                if (msg.isStarred || msg.isImportant) {
+                  const reason =
+                    msg.isStarred && msg.isImportant
+                      ? 'estrella e importante'
+                      : msg.isStarred
+                        ? 'estrella/destacado'
+                        : 'importante';
+                  protectedList.push(`"${msg.subject}" (${reason})`);
+                } else {
+                  toDelete.push(msg.uid);
+                }
               }
             }
+
+            if (toDelete.length > 0) {
+              const moveRes = await client.messageMove(toDelete, trashPath, { uid: true });
+              deletedCount = toDelete.length;
+              if (moveRes && typeof moveRes === 'object' && 'uidMap' in moveRes && moveRes.uidMap instanceof Map) {
+                trashUids = Array.from(moveRes.uidMap.values()).filter(
+                  (u): u is number => Number.isInteger(u) && u > 0,
+                );
+              }
+            }
+          } finally {
+            lock.release();
           }
 
-          if (toDelete.length > 0) {
-            const moveRes = await client.messageMove(toDelete, trashPath, { uid: true });
-            deletedCount = toDelete.length;
-            if (moveRes && typeof moveRes === 'object' && 'uidMap' in moveRes && moveRes.uidMap instanceof Map) {
-              trashUids = Array.from(moveRes.uidMap.values());
+          // Eliminar permanentemente los correos recién movidos a la papelera
+          let permanentlyDeleted = 0;
+          if (trashUids.length > 0) {
+            const trashLock = await client.getMailboxLock(trashPath);
+            try {
+              await client.messageDelete(trashUids, { uid: true });
+              permanentlyDeleted = trashUids.length;
+            } finally {
+              trashLock.release();
             }
           }
-        } finally {
-          lock.release();
-        }
 
-        // Eliminar permanentemente los correos recién movidos a la papelera
-        let permanentlyDeleted = 0;
-        if (trashUids.length > 0) {
-          const trashLock = await client.getMailboxLock(trashPath);
-          try {
-            await client.messageDelete(trashUids, { uid: true });
-            permanentlyDeleted = trashUids.length;
-          } finally {
-            trashLock.release();
+          const protectedSummary = `Protegidos y omitidos (importantes o con estrella): ${protectedList.length}${protectedList.length > 0 ? `\n  Ejemplos protegidos: ${protectedList.slice(0, 5).join(', ')}` : ''}`;
+
+          if (deletedCount > 0 && permanentlyDeleted === 0) {
+            return `🗑️ Limpieza parcial${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera (${trashPath}): ${deletedCount} correo(s) | Eliminados permanentemente: 0 (no se obtuvieron UIDs válidos en papelera).\n- ${protectedSummary}`;
           }
-        }
 
-        await client.logout();
-
-        return `🗑️ Limpieza permanente completada${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera y eliminados permanentemente: ${permanentlyDeleted > 0 ? permanentlyDeleted : deletedCount} correo(s).\n- Protegidos y omitidos (importantes o con estrella): ${protectedList.length}${protectedList.length > 0 ? `\n  Ejemplos protegidos: ${protectedList.slice(0, 5).join(', ')}` : ''}`;
+          return `🗑️ Limpieza permanente completada${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera: ${deletedCount} correo(s) | Eliminados permanentemente: ${permanentlyDeleted} correo(s).\n- ${protectedSummary}`;
+        });
       } catch (err: any) {
         return `❌ Error al borrar correos en Gmail: ${err.message}`;
       }
     },
   },
 ];
-

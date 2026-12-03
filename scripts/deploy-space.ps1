@@ -61,9 +61,9 @@ if (-not $spaceReady) {
 # --- 3. Cargar secretos desde .env ---
 $allow = @(
   'TELEGRAM_BOT_TOKEN', 'ALLOWED_TELEGRAM_USER_ID', 'OPENROUTER_API_KEY', 'DEFAULT_MODEL',
-  'GEMINI_API_KEY', 'GROQ_API_KEY', 'GROQ_MODEL', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
-  'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'DATABASE_PROVIDER', 'GITHUB_PERSONAL_ACCESS_TOKEN',
-  'SUPABASE_MCP_TOKEN'
+  'GEMINI_API_KEY', 'GEMINI_MODEL', 'GROQ_API_KEY', 'GROQ_MODEL', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
+  'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY', 'DATABASE_PROVIDER',
+  'GITHUB_PERSONAL_ACCESS_TOKEN', 'SUPABASE_MCP_TOKEN', 'GMAIL_USER', 'GMAIL_APP_PASSWORD'
 )
 $fixed = @{ NODE_ENV = 'production'; PORT = '7860' }
 
@@ -71,8 +71,13 @@ $pairs = @{}
 if (Test-Path $EnvFile) {
   foreach ($line in Get-Content $EnvFile) {
     if ($line -match '^\s*#' -or $line -notmatch '=') { continue }
-    $k = ($line -split '=', 2)[0].Trim()
-    $v = ($line -split '=', 2)[1].Trim()
+    $parts = $line -split '=', 2
+    $k = $parts[0].Trim()
+    $v = $parts[1].Trim()
+    if (($v.StartsWith('"') -and $v.EndsWith('"') -and $v.Length -ge 2) -or
+        ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2)) {
+      $v = $v.Substring(1, $v.Length - 2)
+    }
     if ($allow -contains $k -and $v) { $pairs[$k] = $v }
   }
 }

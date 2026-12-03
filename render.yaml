@@ -32,6 +32,10 @@ services:
         sync: false
       - key: DEFAULT_MODEL
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: ELEVENLABS_API_KEY
@@ -43,4 +47,8 @@ services:
       - key: GITHUB_PERSONAL_ACCESS_TOKEN
         sync: false
       - key: SUPABASE_MCP_TOKEN
+        sync: false
+      - key: GMAIL_USER
+        sync: false
+      - key: GMAIL_APP_PASSWORD
         sync: false
