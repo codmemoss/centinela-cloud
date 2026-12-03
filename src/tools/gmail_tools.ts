@@ -327,7 +327,7 @@ export const gmailTools: ToolDefinition[] = [
   {
     name: 'delete_gmail',
     description:
-      'Mueve a la papelera exactamente la cantidad de correos solicitada por Luis Guillermo (con o sin filtro de búsqueda), PROTEGIENDO SIEMPRE los marcados como Importantes (\\Important) o con Estrella/Destacados (\\Flagged).',
+      'Mueve a la papelera y luego elimina permanentemente exactamente la cantidad de correos solicitada por Luis Guillermo (con o sin filtro de búsqueda), PROTEGIENDO SIEMPRE los marcados como Importantes (\\Important) o con Estrella/Destacados (\\Flagged).',
     parameters: {
       type: 'object',
       properties: {
@@ -352,6 +352,9 @@ export const gmailTools: ToolDefinition[] = [
         await client.connect();
 
         const lock = await client.getMailboxLock('INBOX');
+        let deletedCount = 0;
+        let trashUids: number[] = [];
+        const protectedList: string[] = [];
         try {
           const criteria = q ? { or: [{ subject: q }, { from: q }, { body: q }] } : { all: true };
           const uids = (await client.search(criteria, { uid: true })) || [];
@@ -364,7 +367,6 @@ export const gmailTools: ToolDefinition[] = [
           // Revisar desde los más recientes hacia atrás hasta completar la cantidad exacta pedida
           const orderedUids = [...uids].reverse();
           const toDelete: number[] = [];
-          const protectedList: string[] = [];
 
           // Procesar en lotes para no descargar toda la bandeja si solo pidió pocos
           const batchSize = Math.min(orderedUids.length, Math.max(requestedCount * 2, 30));
@@ -386,14 +388,31 @@ export const gmailTools: ToolDefinition[] = [
           }
 
           if (toDelete.length > 0) {
-            await client.messageMove(toDelete, '[Gmail]/Trash', { uid: true });
+            const moveRes = await client.messageMove(toDelete, '[Gmail]/Trash', { uid: true });
+            deletedCount = toDelete.length;
+            if (moveRes && typeof moveRes === 'object' && 'uidMap' in moveRes && moveRes.uidMap instanceof Map) {
+              trashUids = Array.from(moveRes.uidMap.values());
+            }
           }
-
-          return `🗑️ Limpieza completada${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a la papelera: ${toDelete.length} correo(s).\n- Protegidos y omitidos (importantes o con estrella): ${protectedList.length}${protectedList.length > 0 ? `\n  Ejemplos protegidos: ${protectedList.slice(0, 5).join(', ')}` : ''}`;
         } finally {
           lock.release();
-          await client.logout();
         }
+
+        // Eliminar permanentemente los correos recién movidos a [Gmail]/Trash
+        let permanentlyDeleted = 0;
+        if (trashUids.length > 0) {
+          const trashLock = await client.getMailboxLock('[Gmail]/Trash');
+          try {
+            await client.messageDelete(trashUids, { uid: true });
+            permanentlyDeleted = trashUids.length;
+          } finally {
+            trashLock.release();
+          }
+        }
+
+        await client.logout();
+
+        return `🗑️ Limpieza permanente completada${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera y eliminados permanentemente: ${permanentlyDeleted > 0 ? permanentlyDeleted : deletedCount} correo(s).\n- Protegidos y omitidos (importantes o con estrella): ${protectedList.length}${protectedList.length > 0 ? `\n  Ejemplos protegidos: ${protectedList.slice(0, 5).join(', ')}` : ''}`;
       } catch (err: any) {
         return `❌ Error al borrar correos en Gmail: ${err.message}`;
       }
