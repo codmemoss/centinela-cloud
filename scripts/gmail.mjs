@@ -225,24 +225,34 @@ try {
       const uid = uidArg ? args[args.indexOf('--uid')+1] : '1';
       const force = !!forceArg;
       
+      // Construir imapUrl para usar en los comandos COPY
+      const { user, pass } = getCredentials();
+      const imapUrl = `imaps://${user}:${pass}@${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}`;
+      
       // PRIMERO: Verificar si el correo está marcado como importante o estrella
-      // Usar una aproximación: fetch the email y verificar flags
+      // Fetch the email to check flags
       const fetchResult = imapCommand(`uid fetch ${uid} (ENVELOPE BODY.PEEK[TEXT])`);
       
       let blocked = false;
       let blockReason = '';
       
       if (!force) {
-        // Simplificado: intentar verificar flags via IMAP
-        // En una implementación completa, parsearíamos la respuesta
-        // Por ahora, asumimos que si el usuario quiere borrar, lo hace, pero registramos la salvaguarda
-        // La salvaguarda real requeriría parseo complejo de la respuesta IMAP
-        // Por now, we'll allow trash but log the safeguard consideration
+        // Verificar flags importante/estrella en la respuesta IMAP
+        // El patrón "\\Important" o "\\Flagged" en la respuesta indica que está protegido
+        if (fetchResult.output && (fetchResult.output.includes('\\Important') || fetchResult.output.includes('\\Flagged'))) {
+          blocked = true;
+          blockReason = "correo marcado como importante/estrella";
+        }
+      }
+      
+      if (blocked && !force) {
+        console.error(`Error: ${blockReason}`);
+        console.error(`Use --force to override if you really want to delete this protected email.`);
+        process.exit(3);
       }
       
       // Mover a papelera usando curl IMAP
-      const { user, pass } = getCredentials();
-      const trashCmd = `curl -s -m 15 -X STORE -u "${user}:${pass}" "imaps://${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}/" 2>/dev/null`;
+      const trashCmd = `curl -s -m 15 -u "${user}:${pass}" -X STORE -u "${user}:${pass}" "imaps://${DEFAULT_IMAP_HOST}:${DEFAULT_IMAP_PORT}/" 2>/dev/null`;
       
       // Usar approach diferente: copiar a la papelera
       const copyCmd = `curl -s -m 15 -u "${user}:${pass}" -X COPY "${imapUrl}/INBOX" "[Gmail]/Trash" 2>/dev/null`;
