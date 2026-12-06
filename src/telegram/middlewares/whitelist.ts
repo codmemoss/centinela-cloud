@@ -1,5 +1,6 @@
 import { Middleware, Context } from 'grammy';
 import { config } from '../../config/env.js';
+import { agentRegistry } from '../../agents/registry.js';
 
 /**
  * Middleware de seguridad estricto (Security Whitelist).
@@ -19,6 +20,9 @@ export const whitelistMiddleware: Middleware<Context> = async (ctx, next) => {
       ? `@${ctx.from.username}`
       : (ctx.from?.first_name ?? 'desconocido');
     console.warn(`🛡️ [Seguridad] Acceso NO autorizado bloqueado: ${nombre} (ID: ${userId})`);
+    agentRegistry
+      .audit('telegram_whitelist_blocked', { userId, nombre }, 'warn')
+      .catch(() => {});
     return;
   }
 

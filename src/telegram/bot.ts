@@ -12,6 +12,7 @@ import { transcribeAudio } from '../voice/stt.js';
 import { synthesizeSpeech } from '../voice/tts.js';
 import { getMemoryStore } from '../memory/memory.js';
 import { mcpManager } from '../mcp/manager.js';
+import { agentRegistry } from '../agents/registry.js';
 import fs from 'fs';
 import path from 'path';
 import https from 'https';
@@ -289,6 +290,16 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
       await next();
     } catch (err) {
       console.error('❌ Error en handler de Telegram:', err);
+      agentRegistry
+        .audit(
+          'telegram_handler_error',
+          {
+            userId: ctx.from?.id?.toString() || '0',
+            error: err instanceof Error ? err.message : String(err),
+          },
+          'error',
+        )
+        .catch(() => {});
       if (ctx.chat?.id) {
         await ctx.reply('⚠️ Tuve un error interno procesando tu mensaje; intenta de nuevo.').catch(() => {});
       }

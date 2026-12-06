@@ -46,7 +46,7 @@ async function checkLLM(): Promise<void> {
   try {
     const result = await generateCompletion(
       [{ role: 'user', content: 'Responde solo: OK' }],
-      { maxTokens: 10, temperature: 0 },
+      { maxTokens: 300, temperature: 0 },
     );
     ok('OpenRouter', `${result.model} → ${result.content.trim().slice(0, 40)}`);
   } catch (error) {

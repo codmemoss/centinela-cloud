@@ -145,7 +145,7 @@ export async function chatCompletion(
         model: targetModel,
         messages: [{ role: 'system', content: systemContent }, ...messages],
         temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens ?? 1500,
+        max_tokens: options.maxTokens ?? 2500,
       };
 
       if (options.tools && options.tools.length > 0) {
@@ -238,7 +238,7 @@ export async function groqChatCompletion(
     model: targetModel,
     messages: [{ role: 'system', content: systemContent }, ...messages],
     temperature: options.temperature ?? 0.7,
-    max_tokens: options.maxTokens ?? 1500,
+    max_tokens: options.maxTokens ?? 2500,
   };
 
   if (options.tools && options.tools.length > 0) {
