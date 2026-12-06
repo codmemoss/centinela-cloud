@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isCloudEnvironment } from '../config/env.js';
+import { isCloudEnvironment, isLocalhostUrl } from '../config/env.js';
 
 export interface McpServerConfig {
   type: 'http' | 'stdio';
@@ -36,7 +36,7 @@ function isUnconfiguredHttpServer(server: McpServerConfig): boolean {
   if (server.type !== 'http') return false;
   const url = server.url?.trim() ?? '';
   if (!url) return true;
-  if (isCloudEnvironment() && /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(url)) {
+  if (isCloudEnvironment() && isLocalhostUrl(url)) {
     return true;
   }
   if (!server.headers) return false;

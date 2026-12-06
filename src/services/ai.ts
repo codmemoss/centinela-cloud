@@ -1,4 +1,9 @@
-import { config, isCloudEnvironment } from '../config/env.js';
+import {
+  config,
+  hasActiveGmailConfig,
+  hasActiveN8nConfig,
+  isCloudEnvironment,
+} from '../config/env.js';
 import type { OpenRouterTool } from '../mcp/manager.js';
 import { buildSkillsPromptSection } from '../skills/loader.js';
 
@@ -77,8 +82,8 @@ Personalidad y Esencia Venezolana Auténtica (Sin Censuras):
 /** Construye el prompt del sistema adaptado a entorno nube (24/7) o local. */
 export function buildSystemPrompt(): string {
   const inCloud = isCloudEnvironment();
-  const hasGmail = Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
-  const hasN8n = !inCloud && Boolean(config.N8N_MCP_URL?.trim() && config.N8N_MCP_TOKEN?.trim());
+  const hasGmail = hasActiveGmailConfig();
+  const hasN8n = hasActiveN8nConfig();
 
   const extras: string[] = [];
   if (hasGmail) {
@@ -87,7 +92,7 @@ export function buildSystemPrompt(): string {
     );
   } else if (inCloud) {
     extras.push(
-      '   - Correo Gmail: Por seguridad, las credenciales personales de Gmail no se almacenan en la nube; si Luis Guillermo pide revisar o enviar correos desde la instancia cloud, indícale amablemente que esa función solo corre cuando enciende su entorno local.',
+      '   - Correo Gmail: Esta instancia en la nube aún no tiene configuradas GMAIL_USER y GMAIL_APP_PASSWORD en el panel cifrado de Render; si Luis Guillermo pide usar Gmail 24/7 en la nube, indícale que añada ambas variables en Environment de Render (nunca en Git).',
     );
   }
 
@@ -97,7 +102,7 @@ export function buildSystemPrompt(): string {
     );
   } else if (inCloud) {
     extras.push(
-      '   - Automatizaciones n8n: n8n corre localmente en la PC de Luis Guillermo; si pide flujos de n8n desde la nube, infórmale que requiere su instancia local activa.',
+      '   - Automatizaciones n8n: Para usar n8n 24/7 en la nube sin depender de la PC local, configura N8N_MCP_URL con una URL HTTPS pública de n8n en la nube (nunca localhost/127.0.0.1) y N8N_MCP_TOKEN en Render.',
     );
   }
 

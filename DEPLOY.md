@@ -25,9 +25,11 @@ Nunca se sube `.env`: en la plataforma se cargan como *secretos* / variables de 
 | `NODE_ENV` | sí | **`production`** activa el modo nube (HTTP plano en el puerto del proxy) |
 | `PORT` | lo inyecta la plataforma | Render y HF asignan el puerto; el proceso lo respeta |
 
-> **Separación nube vs local:** No configures `GMAIL_USER`, `GMAIL_APP_PASSWORD`,
-> `N8N_MCP_URL` (`127.0.0.1`) ni `N8N_MCP_TOKEN` en Render. Esas herramientas pertenecen al PC
-> local y en la nube se omiten automáticamente para evitar fallos o fugas.
+> **Integración 100% nube (Gmail y n8n sin PC):** Nunca subas `.env` a Git. Si quieres
+> que Gmail o n8n funcionen 24/7 con la PC apagada, carga `GMAIL_USER` + `GMAIL_APP_PASSWORD`
+> y un `N8N_MCP_URL` HTTPS público (de un servidor n8n en la nube, nunca `127.0.0.1`/`localhost`)
+> directamente en las variables cifradas de Render. Mientras `N8N_MCP_URL` apunte a
+> `127.0.0.1`/esté vacío o falte `GMAIL_*`, la nube los omite de forma segura sin romper el arranque.
 
 `NODE_ENV=production` activa el servidor HTTP plano (healthcheck en `/health` y receptor
 Telegram en `/telegram-webhook`), dejando el TLS al proxy de la plataforma. En local sigue

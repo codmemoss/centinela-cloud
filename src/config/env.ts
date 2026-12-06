@@ -120,3 +120,26 @@ export function isCloudEnvironment(): boolean {
     process.env.CENTINELA_TLS === '0'
   );
 }
+
+/** Detecta si una URL apunta a una instancia local inaccesible desde la nube. */
+export function isLocalhostUrl(url?: string): boolean {
+  const trimmed = url?.trim() ?? '';
+  if (!trimmed) return false;
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|host\.docker\.internal)(?::\d+)?(?:\/|$)/i.test(
+    trimmed,
+  );
+}
+
+/** Indica si Gmail está configurado para operar en el entorno actual. */
+export function hasActiveGmailConfig(): boolean {
+  return Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
+}
+
+/** Indica si n8n MCP está configurado con una URL accesible en el entorno actual. */
+export function hasActiveN8nConfig(): boolean {
+  const url = config.N8N_MCP_URL?.trim();
+  const token = config.N8N_MCP_TOKEN?.trim();
+  if (!url || !token) return false;
+  if (isCloudEnvironment() && isLocalhostUrl(url)) return false;
+  return true;
+}

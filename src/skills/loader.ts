@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, isCloudEnvironment } from '../config/env.js';
+import { hasActiveGmailConfig, hasActiveN8nConfig } from '../config/env.js';
 
 export interface SkillMeta {
   name: string;
@@ -63,13 +63,8 @@ export function discoverSkills(): SkillMeta[] {
 function isSkillEnabledForRuntime(skill: SkillMeta): boolean {
   const key = skill.name.toLowerCase();
   if (IDE_ONLY_SKILLS.has(key)) return false;
-  if (key === 'gmail-asistente') {
-    return Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
-  }
-  if (key === 'n8n-asistente') {
-    if (isCloudEnvironment()) return false;
-    return Boolean(config.N8N_MCP_URL?.trim() && config.N8N_MCP_TOKEN?.trim());
-  }
+  if (key === 'gmail-asistente') return hasActiveGmailConfig();
+  if (key === 'n8n-asistente') return hasActiveN8nConfig();
   return true;
 }
 
@@ -84,7 +79,7 @@ export function buildSkillsPromptSection(): string {
 
 /** Lee las instrucciones completas (SKILL.md) de una habilidad por su nombre. */
 export function readSkillContent(skillName: string): string | null {
-  const skills = discoverSkills();
+  const skills = discoverSkills().filter(isSkillEnabledForRuntime);
   const normalized = skillName.trim().toLowerCase();
   const found = skills.find(
     (s) => s.name.toLowerCase() === normalized || path.basename(s.dirPath).toLowerCase() === normalized,

@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { config } from '../config/env.js';
+import { config, hasActiveGmailConfig } from '../config/env.js';
 import { getMemoryStore } from '../memory/memory.js';
 import {
   chatCompletion,
@@ -20,7 +20,7 @@ import type { ToolDefinition } from '../tools/types.js';
 
 function getActiveLocalTools(): ToolDefinition[] {
   const base: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools];
-  if (config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim()) {
+  if (hasActiveGmailConfig()) {
     base.push(...gmailTools);
   }
   return base;

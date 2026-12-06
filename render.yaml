@@ -48,4 +48,17 @@ services:
         sync: false
       - key: SUPABASE_MCP_TOKEN
         sync: false
-      # Nota: GMAIL_USER y GMAIL_APP_PASSWORD no se declaran ni suben a la nube; permanecen solo en local.
+      - key: RENDER_EXTERNAL_URL
+        sync: false
+      - key: GMAIL_USER
+        sync: false
+      - key: GMAIL_APP_PASSWORD
+        sync: false
+      - key: N8N_MCP_URL
+        sync: false
+      - key: N8N_MCP_TOKEN
+        sync: false
+      - key: N8N_WEBHOOK_SECRET
+        sync: false
+      # Nota: los valores con sync: false nunca se suben a Git; se guardan cifrados en Render.
+      # Para n8n en la nube, N8N_MCP_URL debe ser HTTPS pública (nunca 127.0.0.1/localhost).

@@ -1,4 +1,4 @@
-﻿# Crea el servicio de Centinela en Render y carga los secretos desde .env
+# Crea el servicio de Centinela en Render y carga los secretos desde .env
 #
 # Uso:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\render-setup.ps1 -RenderApiKey "rnd_xxx"
@@ -20,6 +20,7 @@ param(
   [string]$Branch = 'main',
   [string]$Region = 'oregon',
   [string]$EnvFile = '',
+  [switch]$IncludeGmail,
   [switch]$SkipDeploy
 )
 
@@ -116,13 +117,16 @@ $margen = 750 - $horas
 Write-Host ("Presupuesto: {0} h de 750 h del plan free este mes ({1} días). Margen: {2} h." -f $horas, $dias, $margen)
 if ($margen -lt 12) { Write-Warning 'Margen muy ajustado: no crees otro servicio free ni dejes procesos duplicados.' }
 
-# --- 5. Variables de entorno desde .env (conservando las existentes en Render, excluyendo GMAIL_* que es solo local) ---
+# --- 5. Variables de entorno desde .env (conservando las existentes en Render; Gmail opcional con -IncludeGmail y n8n solo si URL es pública) ---
 $allow = @(
   'TELEGRAM_BOT_TOKEN', 'ALLOWED_TELEGRAM_USER_ID', 'OPENROUTER_API_KEY', 'DEFAULT_MODEL',
   'GEMINI_API_KEY', 'GEMINI_MODEL', 'GROQ_API_KEY', 'GROQ_MODEL', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
   'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY', 'GITHUB_PERSONAL_ACCESS_TOKEN',
-  'SUPABASE_MCP_TOKEN'
+  'SUPABASE_MCP_TOKEN', 'RENDER_EXTERNAL_URL'
 )
+if ($IncludeGmail) {
+  $allow += @('GMAIL_USER', 'GMAIL_APP_PASSWORD')
+}
 $merged = @{}
 try {
   $currentVars = Invoke-Render 'GET' "/services/$serviceId/env-vars" $null
@@ -136,6 +140,7 @@ try {
   Write-Warning "No se pudieron consultar las variables actuales en Render: $($_.Exception.Message)"
 }
 
+$envParsed = @{}
 if (Test-Path $EnvFile) {
   foreach ($line in Get-Content $EnvFile) {
     if ($line -match '^\s*#' -or $line -notmatch '=') { continue }
@@ -146,14 +151,22 @@ if (Test-Path $EnvFile) {
         ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2)) {
       $v = $v.Substring(1, $v.Length - 2)
     }
+    if ($v) { $envParsed[$k] = $v }
     if ($allow -contains $k -and $v) { $merged[$k] = $v }
+  }
+}
+if ($envParsed.ContainsKey('N8N_MCP_URL')) {
+  $n8nUrl = $envParsed['N8N_MCP_URL']
+  if ($n8nUrl -match '^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|host\.docker\.internal)(?::\d+)?(?:/|$)') {
+    Write-Warning 'N8N_MCP_URL local detectada en .env (127.0.0.1/localhost); se omite para Render. Usa una URL HTTPS pública si despliegas n8n en la nube.'
+  } else {
+    $merged['N8N_MCP_URL'] = $n8nUrl
+    if ($envParsed.ContainsKey('N8N_MCP_TOKEN')) { $merged['N8N_MCP_TOKEN'] = $envParsed['N8N_MCP_TOKEN'] }
+    if ($envParsed.ContainsKey('N8N_WEBHOOK_SECRET')) { $merged['N8N_WEBHOOK_SECRET'] = $envParsed['N8N_WEBHOOK_SECRET'] }
   }
 }
 $merged['NODE_ENV'] = 'production'
 $merged['DATABASE_PROVIDER'] = 'supabase'
-# Garantizar que credenciales personales de Gmail nunca queden almacenadas en Render
-$null = $merged.Remove('GMAIL_USER')
-$null = $merged.Remove('GMAIL_APP_PASSWORD')
 
 $vars = @()
 foreach ($k in ($merged.Keys | Sort-Object)) {
