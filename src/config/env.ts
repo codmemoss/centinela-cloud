@@ -40,6 +40,8 @@ const envSchema = z.object({
   GMAIL_APP_PASSWORD: z.string().optional(),
   N8N_MCP_URL: z.string().optional(),
   N8N_MCP_TOKEN: z.string().optional(),
+  N8N_BASE_URL: z.string().optional(),
+  N8N_API_KEY: z.string().optional(),
   N8N_WEBHOOK_SECRET: z.string().optional(),
 
   // App
@@ -94,6 +96,8 @@ export const config: Config = result.success
       GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD,
       N8N_MCP_URL: process.env.N8N_MCP_URL,
       N8N_MCP_TOKEN: process.env.N8N_MCP_TOKEN,
+      N8N_BASE_URL: process.env.N8N_BASE_URL,
+      N8N_API_KEY: process.env.N8N_API_KEY,
       N8N_WEBHOOK_SECRET: process.env.N8N_WEBHOOK_SECRET,
       PORT: Number(process.env.PORT ?? 3000),
       NODE_ENV: process.env.NODE_ENV || 'development',
@@ -135,11 +139,28 @@ export function hasActiveGmailConfig(): boolean {
   return Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
 }
 
-/** Indica si n8n MCP está configurado con una URL accesible en el entorno actual. */
+/** Indica si n8n (MCP o REST API) está configurado con una URL accesible en el entorno actual. */
 export function hasActiveN8nConfig(): boolean {
-  const url = config.N8N_MCP_URL?.trim();
-  const token = config.N8N_MCP_TOKEN?.trim();
-  if (!url || !token) return false;
-  if (isCloudEnvironment() && isLocalhostUrl(url)) return false;
-  return true;
+  const baseUrl = getActiveN8nBaseUrl();
+  if (!baseUrl) return false;
+  const hasMcp = Boolean(config.N8N_MCP_URL?.trim() && config.N8N_MCP_TOKEN?.trim());
+  const hasRest = Boolean(config.N8N_API_KEY?.trim());
+  return hasMcp || hasRest;
+}
+
+/**
+ * Devuelve la URL base de n8n segura para el entorno actual (null si falta o si
+ * apunta a localhost/127.0.0.1 estando Centinela desplegado en la nube).
+ */
+export function getActiveN8nBaseUrl(): string | null {
+  const explicit = config.N8N_BASE_URL?.trim();
+  const mcpUrl = config.N8N_MCP_URL?.trim();
+  let candidate = explicit || '';
+  if (!candidate && mcpUrl) {
+    candidate = mcpUrl.replace(/\/mcp-server\/http\/?$/i, '');
+  }
+  const normalized = candidate.replace(/\/+$/, '');
+  if (!normalized) return null;
+  if (isCloudEnvironment() && isLocalhostUrl(normalized)) return null;
+  return normalized;
 }

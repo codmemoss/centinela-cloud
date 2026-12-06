@@ -26,8 +26,10 @@ Nunca se sube `.env`: en la plataforma se cargan como *secretos* / variables de 
 | `PORT` | lo inyecta la plataforma | Render y HF asignan el puerto; el proceso lo respeta |
 
 > **Integración 100% nube (Gmail y n8n sin PC):** Nunca subas `.env` a Git. Si quieres
-> que Gmail o n8n funcionen 24/7 con la PC apagada, carga `GMAIL_USER` + `GMAIL_APP_PASSWORD`
-> y un `N8N_MCP_URL` HTTPS público (de un servidor n8n en la nube, nunca `127.0.0.1`/`localhost`)
+> que Gmail o n8n funcionen 24/7 con la PC apagada, carga `GMAIL_USER` + `GMAIL_APP_PASSWORD`,
+> un `N8N_MCP_URL` / `N8N_BASE_URL` HTTPS público (desplegado siguiendo
+> [deploy/n8n-cloud/README.md](deploy/n8n-cloud/README.md) sobre Supabase, nunca
+> `127.0.0.1`/`localhost`), `N8N_MCP_TOKEN`, `N8N_API_KEY` y `N8N_WEBHOOK_SECRET`
 > directamente en las variables cifradas de Render. Mientras `N8N_MCP_URL` apunte a
 > `127.0.0.1`/esté vacío o falte `GMAIL_*`, la nube los omite de forma segura sin romper el arranque.
 

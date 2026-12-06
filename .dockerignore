@@ -12,6 +12,7 @@ HISTORIAL_CONVERSACIONES.txt
 scripts/
 cloud-deploy-test.txt
 docker-compose.n8n.yml
+deploy/
 skills/obsidian-memory-bank/
 skills/permissioned-github/
 skills/youtube-dev-researcher/

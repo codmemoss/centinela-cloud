@@ -9,6 +9,7 @@ yarn-error.log*
 .env
 .env.*
 !.env.example
+!deploy/n8n-cloud/.env.n8n.example
 serviceAccountKey.json
 *.pem
 *.key

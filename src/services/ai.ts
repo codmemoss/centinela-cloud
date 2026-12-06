@@ -98,11 +98,11 @@ export function buildSystemPrompt(): string {
 
   if (hasN8n) {
     extras.push(
-      '   - Automatizaciones n8n: Si Luis Guillermo pide consultar o ejecutar flujos en n8n, usa las herramientas MCP de n8n (n8n__*) disponibles.',
+      '   - Automatizaciones n8n: Si Luis Guillermo pide consultar, crear, activar o ejecutar flujos en n8n en la nube, usa las herramientas MCP de n8n (n8n__*) y las herramientas REST/Webhook (n8n_list_workflows, n8n_create_workflow, n8n_activate_workflow, n8n_trigger_webhook) disponibles.',
     );
   } else if (inCloud) {
     extras.push(
-      '   - Automatizaciones n8n: Para usar n8n 24/7 en la nube sin depender de la PC local, configura N8N_MCP_URL con una URL HTTPS pública de n8n en la nube (nunca localhost/127.0.0.1) y N8N_MCP_TOKEN en Render.',
+      '   - Automatizaciones n8n: Para usar n8n 24/7 en la nube sin depender de la PC local, despliega n8n siguiendo deploy/n8n-cloud/README.md (con Supabase) y configura N8N_MCP_URL / N8N_BASE_URL con URL HTTPS pública (nunca localhost/127.0.0.1), N8N_MCP_TOKEN y N8N_API_KEY en Render.',
     );
   }
 

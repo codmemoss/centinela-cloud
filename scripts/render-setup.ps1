@@ -1,4 +1,4 @@
-# Crea el servicio de Centinela en Render y carga los secretos desde .env
+﻿# Crea el servicio de Centinela en Render y carga los secretos desde .env
 #
 # Uso:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\render-setup.ps1 -RenderApiKey "rnd_xxx"
@@ -155,13 +155,17 @@ if (Test-Path $EnvFile) {
     if ($allow -contains $k -and $v) { $merged[$k] = $v }
   }
 }
-if ($envParsed.ContainsKey('N8N_MCP_URL')) {
-  $n8nUrl = $envParsed['N8N_MCP_URL']
-  if ($n8nUrl -match '^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|host\.docker\.internal)(?::\d+)?(?:/|$)') {
-    Write-Warning 'N8N_MCP_URL local detectada en .env (127.0.0.1/localhost); se omite para Render. Usa una URL HTTPS pública si despliegas n8n en la nube.'
+if ($envParsed.ContainsKey('N8N_MCP_URL') -or $envParsed.ContainsKey('N8N_BASE_URL')) {
+  $localPattern = '^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|host\.docker\.internal)(?::\d+)?(?:/|$)'
+  $n8nMcpUrl = $envParsed['N8N_MCP_URL']
+  $n8nBaseUrl = $envParsed['N8N_BASE_URL']
+  if (($n8nMcpUrl -and $n8nMcpUrl -match $localPattern) -or ($n8nBaseUrl -and $n8nBaseUrl -match $localPattern)) {
+    Write-Warning 'URL local de n8n detectada en .env (127.0.0.1/localhost); se omite para Render. Usa una URL HTTPS pública si despliegas n8n en la nube.'
   } else {
-    $merged['N8N_MCP_URL'] = $n8nUrl
+    if ($n8nMcpUrl) { $merged['N8N_MCP_URL'] = $n8nMcpUrl }
+    if ($n8nBaseUrl) { $merged['N8N_BASE_URL'] = $n8nBaseUrl }
     if ($envParsed.ContainsKey('N8N_MCP_TOKEN')) { $merged['N8N_MCP_TOKEN'] = $envParsed['N8N_MCP_TOKEN'] }
+    if ($envParsed.ContainsKey('N8N_API_KEY')) { $merged['N8N_API_KEY'] = $envParsed['N8N_API_KEY'] }
     if ($envParsed.ContainsKey('N8N_WEBHOOK_SECRET')) { $merged['N8N_WEBHOOK_SECRET'] = $envParsed['N8N_WEBHOOK_SECRET'] }
   }
 }

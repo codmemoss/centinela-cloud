@@ -1,0 +1,51 @@
+# Blueprint opcional para desplegar n8n en un workspace/cuenta dedicada de Render
+# Nota: Si la cuenta free ya ejecuta Centinela (~744 h/mes), NO añadas un segundo
+# servicio free al mismo workspace porque superarías el límite de 750 h/mes.
+
+services:
+  - type: web
+    name: centinela-n8n
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      - key: DB_TYPE
+        value: postgresdb
+      - key: DB_POSTGRESDB_PORT
+        value: "5432"
+      - key: DB_POSTGRESDB_DATABASE
+        value: postgres
+      - key: DB_POSTGRESDB_SCHEMA
+        value: n8n
+      - key: DB_POSTGRESDB_HOST
+        value: aws-0-us-east-1.pooler.supabase.com
+      - key: DB_POSTGRESDB_USER
+        value: postgres.kgsssdhejhoeldhpxtow
+      - key: DB_POSTGRESDB_PASSWORD
+        sync: false
+      - key: DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED
+        value: "false"
+      - key: N8N_ENCRYPTION_KEY
+        sync: false
+      - key: N8N_HOST
+        sync: false
+      - key: N8N_PROTOCOL
+        value: https
+      - key: WEBHOOK_URL
+        sync: false
+      - key: N8N_EDITOR_BASE_URL
+        sync: false
+      - key: N8N_PROXY_HOPS
+        value: "1"
+      - key: EXECUTIONS_DATA_PRUNE
+        value: "true"
+      - key: EXECUTIONS_DATA_MAX_AGE
+        value: "168"
+      - key: EXECUTIONS_DATA_PRUNE_MAX_COUNT
+        value: "5000"
+      - key: GENERIC_TIMEZONE
+        value: America/Caracas
+      - key: TZ
+        value: America/Caracas

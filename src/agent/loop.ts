@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { config, hasActiveGmailConfig } from '../config/env.js';
+import { config, getActiveN8nBaseUrl, hasActiveGmailConfig } from '../config/env.js';
 import { getMemoryStore } from '../memory/memory.js';
 import {
   chatCompletion,
@@ -16,12 +16,20 @@ import { skillTools } from '../tools/skill_tools.js';
 import { telegramTools } from '../tools/telegram_tools.js';
 import { imageTools } from '../tools/image_tools.js';
 import { gmailTools } from '../tools/gmail_tools.js';
+import { n8nTools } from '../tools/n8n_tools.js';
 import type { ToolDefinition } from '../tools/types.js';
 
 function getActiveLocalTools(): ToolDefinition[] {
   const base: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools];
   if (hasActiveGmailConfig()) {
     base.push(...gmailTools);
+  }
+  if (getActiveN8nBaseUrl()) {
+    if (config.N8N_API_KEY?.trim()) {
+      base.push(...n8nTools);
+    } else {
+      base.push(...n8nTools.filter((t) => t.name === 'n8n_trigger_webhook'));
+    }
   }
   return base;
 }

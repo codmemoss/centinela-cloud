@@ -58,6 +58,10 @@ services:
         sync: false
       - key: N8N_MCP_TOKEN
         sync: false
+      - key: N8N_BASE_URL
+        sync: false
+      - key: N8N_API_KEY
+        sync: false
       - key: N8N_WEBHOOK_SECRET
         sync: false
       # Nota: los valores con sync: false nunca se suben a Git; se guardan cifrados en Render.

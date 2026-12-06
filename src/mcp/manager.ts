@@ -26,7 +26,8 @@ interface ConnectedServer {
   tools: McpToolInfo[];
 }
 
-const CONNECT_TIMEOUT_MS = 10_000;
+const STDIO_CONNECT_TIMEOUT_MS = 10_000;
+const HTTP_CONNECT_TIMEOUT_MS = 35_000;
 const CALL_TIMEOUT_MS = 60_000;
 const RETRY_COOLDOWN_MS = 30_000;
 const MAX_TOOL_NAME = 64;
@@ -111,6 +112,12 @@ class McpManager {
     return /invalid access token|unauthorized|forbidden|\b401\b|\b403\b/i.test(detail);
   }
 
+  private isTransientOrStaleSessionError(detail: string): boolean {
+    return /timeout|econnreset|etimedout|econnrefused|fetch failed|network|socket|session|\b404\b|\b502\b|\b503\b|\b504\b/i.test(
+      detail,
+    );
+  }
+
   private async tryConnectEntry(name: string, serverConfig: McpServerConfig): Promise<void> {
     this.lastRetryAt.set(name, Date.now());
     try {
@@ -128,12 +135,13 @@ class McpManager {
     }
   }
 
-  /** Reintenta servidores con fallo transitorio (ej. n8n local encendido después de Centinela). */
-  private async retryMissingServers(): Promise<void> {
+  /** Reintenta servidores con fallo transitorio (ej. cold start de n8n o MCP en la nube). */
+  private async retryMissingServers(force = false): Promise<void> {
     if (this.retryPromise) return this.retryPromise;
     const now = Date.now();
     const pending = this.configuredServers.filter(([name]) => {
       if (this.servers.has(name) || this.permanentlyFailed.has(name)) return false;
+      if (force) return true;
       const last = this.lastRetryAt.get(name) ?? 0;
       return now - last >= RETRY_COOLDOWN_MS;
     });
@@ -149,6 +157,7 @@ class McpManager {
 
   private async connectServer(name: string, config: McpServerConfig): Promise<ConnectedServer> {
     const client = new Client({ name: 'centinela', version: '1.0.0' }, { capabilities: {} });
+    const connectTimeout = config.type === 'http' ? HTTP_CONNECT_TIMEOUT_MS : STDIO_CONNECT_TIMEOUT_MS;
 
     let transport;
     if (config.type === 'stdio') {
@@ -165,9 +174,9 @@ class McpManager {
       });
     }
 
-    await withTimeout(client.connect(transport), CONNECT_TIMEOUT_MS, `conexión a ${name}`);
+    await withTimeout(client.connect(transport), connectTimeout, `conexión a ${name}`);
 
-    const listed = await withTimeout(client.listTools(), CONNECT_TIMEOUT_MS, `listTools de ${name}`);
+    const listed = await withTimeout(client.listTools(), connectTimeout, `listTools de ${name}`);
     const tools: McpToolInfo[] = (listed.tools ?? []).map((tool) => ({
       server: name,
       name: tool.name,
@@ -202,7 +211,11 @@ class McpManager {
   async callTool(qualifiedName: string, args: Record<string, unknown>): Promise<string> {
     await this.init();
 
-    const tool = this.tools.find((item) => item.qualifiedName === qualifiedName);
+    let tool = this.tools.find((item) => item.qualifiedName === qualifiedName);
+    if (!tool) {
+      await this.retryMissingServers(true);
+      tool = this.tools.find((item) => item.qualifiedName === qualifiedName);
+    }
     if (!tool) return `ERROR: herramienta desconocida "${qualifiedName}".`;
 
     if (!this.isAllowed(tool)) {
@@ -210,31 +223,55 @@ class McpManager {
       return `ERROR: la herramienta "${tool.name}" está bloqueada por la política de seguridad.`;
     }
 
-    const server = this.servers.get(tool.server);
-    if (!server) return `ERROR: servidor "${tool.server}" no conectado.`;
-
-    try {
+    const invokeOnce = async (srv: ConnectedServer, t: McpToolInfo): Promise<string> => {
       const result = await withTimeout(
-        server.client.callTool({ name: tool.name, arguments: args }),
+        srv.client.callTool({ name: t.name, arguments: args }),
         CALL_TIMEOUT_MS,
-        `callTool ${tool.name}`,
+        `callTool ${t.name}`,
       );
-
       const content = (result.content ?? []) as Array<{ type: string; text?: string }>;
       const text = content
         .map((block) => (block.type === 'text' ? (block.text ?? '') : `[${block.type}]`))
         .join('\n')
         .trim();
-
       const output = text || '(sin contenido)';
       return result.isError ? `ERROR: ${output}` : output;
+    };
+
+    const server = this.servers.get(tool.server);
+    if (!server) return `ERROR: servidor "${tool.server}" no conectado.`;
+
+    try {
+      return await invokeOnce(server, tool);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       if (this.isAuthFailure(detail)) {
         this.permanentlyFailed.add(tool.server);
         this.servers.delete(tool.server);
         this.tools = this.tools.filter((t) => t.server !== tool.server);
+        console.error(`[MCP] Fallo de autenticación en ${qualifiedName}:`, detail);
+        return `ERROR al ejecutar "${tool.name}": ${detail}`;
       }
+
+      const cfgEntry = this.configuredServers.find(([n]) => n === tool!.server);
+      if (cfgEntry?.[1].type === 'http' && this.isTransientOrStaleSessionError(detail)) {
+        console.warn(`[MCP] Sesión HTTP obsoleta o cold-start en ${tool.server}; reconectando...`);
+        await server.client.close().catch(() => undefined);
+        this.servers.delete(tool.server);
+        await this.tryConnectEntry(tool.server, cfgEntry[1]);
+        const refreshedServer = this.servers.get(tool.server);
+        const refreshedTool = this.tools.find((item) => item.qualifiedName === qualifiedName);
+        if (refreshedServer && refreshedTool) {
+          try {
+            return await invokeOnce(refreshedServer, refreshedTool);
+          } catch (retryErr) {
+            const retryDetail = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            console.error(`[MCP] Fallo tras reconectar ${qualifiedName}:`, retryDetail);
+            return `ERROR al ejecutar "${tool.name}" tras reconectar: ${retryDetail}`;
+          }
+        }
+      }
+
       console.error(`[MCP] Fallo en ${qualifiedName}:`, detail);
       return `ERROR al ejecutar "${tool.name}": ${detail}`;
     }
