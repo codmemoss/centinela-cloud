@@ -303,7 +303,20 @@ async function replyWithTools(
 
   // Si se completaron las rondas máximas de herramientas, generamos una respuesta que sintetice el resultado con el mismo proveedor
   try {
-    const cleanMsgs = messages.filter((m) => m.role === 'user' || m.role === 'assistant') as ChatMessage[];
+    const cleanMsgs: ChatMessage[] = messages
+      .filter((m) => m.role === 'user' || (m.role === 'assistant' && Boolean(m.content?.trim())))
+      .map((m) => ({ role: m.role as 'user' | 'assistant', content: String(m.content) }));
+    const toolOutputs = messages
+      .filter((m) => m.role === 'tool')
+      .slice(-4)
+      .map((m) => String(m.content).slice(0, 1200))
+      .join('\n---\n');
+    if (toolOutputs) {
+      cleanMsgs.push({
+        role: 'user',
+        content: `Resume de forma clara para Luis Guillermo estos últimos resultados obtenidos:\n${toolOutputs}`,
+      });
+    }
     const finalText =
       provider === 'groq'
         ? (await groqChatCompletion(cleanMsgs)).message.content?.trim()

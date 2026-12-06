@@ -1,6 +1,11 @@
 import { Bot, Context, InputFile } from 'grammy';
 import { GoogleGenAI } from '@google/genai';
-import { config, isCloudEnvironment } from '../config/env.js';
+import {
+  config,
+  hasActiveGmailConfig,
+  hasActiveN8nConfig,
+  isCloudEnvironment,
+} from '../config/env.js';
 import { whitelistMiddleware } from './middlewares/whitelist.js';
 import { runAgenticLoop } from '../agent/loop.js';
 import { transcribeAudio } from '../voice/stt.js';
@@ -75,15 +80,27 @@ async function downloadTelegramFile(
   destinationPath: string,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const fileStream = fs.createWriteStream(destinationPath);
-    https.get(fileUrl, (response) => {
+    const req = https.get(fileUrl, { timeout: 20_000 }, (response) => {
+      if ((response.statusCode ?? 0) >= 400) {
+        response.resume();
+        reject(new Error(`Error HTTP ${response.statusCode} al descargar archivo de Telegram`));
+        return;
+      }
+      const fileStream = fs.createWriteStream(destinationPath);
       response.pipe(fileStream);
       fileStream.on('finish', () => {
         fileStream.close();
         resolve();
       });
-      fileStream.on('error', reject);
-    }).on('error', reject);
+      fileStream.on('error', (err) => {
+        fileStream.close();
+        reject(err);
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy(new Error('Timeout al descargar archivo de Telegram'));
+    });
+    req.on('error', reject);
   });
 }
 
@@ -100,12 +117,36 @@ async function imageToBase64(imagePath: string): Promise<string> {
  * @param base64Image Imagen en base64 (sin el header de datos)
  * @param prompt Prompt para el modelo
  */
+async function analyzeImageWithGeminiFallback(base64Image: string, prompt: string): Promise<string | null> {
+  if (!config.GEMINI_API_KEY) return null;
+  try {
+    const ai = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY, httpOptions: { apiVersion: 'v1beta' } });
+    const gemRes = await ai.models.generateContent({
+      model: config.GEMINI_MODEL || 'gemini-3-flash-preview',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: 'image/jpeg', data: base64Image } },
+          ],
+        },
+      ],
+    });
+    return gemRes.text?.trim() || null;
+  } catch (err) {
+    console.warn('⚠️ Gemini Visión falló:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 async function analyzeImageWithOpenRouter(
   base64Image: string,
   prompt: string,
 ): Promise<string> {
   if (!config.OPENROUTER_API_KEY) {
-    return '⚠️ OPENROUTER_API_KEY no configurada: no puedo analizar la imagen.';
+    const gemText = await analyzeImageWithGeminiFallback(base64Image, prompt);
+    return gemText || '⚠️ OPENROUTER_API_KEY no configurada: no puedo analizar la imagen.';
   }
 
   const url = 'https://openrouter.ai/api/v1/chat/completions';
@@ -118,9 +159,8 @@ async function analyzeImageWithOpenRouter(
         content: [
           { type: 'text', text: prompt },
           {
-            type: 'image',
-            // Usamos data URI; el modelo recibe el base64 directo
-            image: base64Image,
+            type: 'image_url',
+            image_url: { url: `data:image/jpeg;base64,${base64Image}` },
           },
         ],
       },
@@ -145,36 +185,23 @@ async function analyzeImageWithOpenRouter(
     if (!response.ok) {
       const errorText = await response.text().catch(() => 'sin detalle');
       console.warn('⚠️ OpenRouter visión falló, intentando Gemini Visión:', response.status, errorText.slice(0, 150));
-      if (config.GEMINI_API_KEY) {
-        const ai = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY, httpOptions: { apiVersion: 'v1beta' } });
-        const gemRes = await ai.models.generateContent({
-          model: config.GEMINI_MODEL || 'gemini-3-flash-preview',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: prompt },
-                { inlineData: { mimeType: 'image/jpeg', data: base64Image } },
-              ],
-            },
-          ],
-        });
-        const gemText = gemRes.text?.trim();
-        if (gemText) return gemText;
-      }
+      const gemText = await analyzeImageWithGeminiFallback(base64Image, prompt);
+      if (gemText) return gemText;
       return `⚠️ Error al analizar imagen (HTTP ${response.status}).`;
     }
 
     const data = (await response.json()) as any;
     const message = data.choices?.[0]?.message;
     if (!message || !message.content) {
-      return '⚠️ El modelo no devolvió análisis de imagen.';
+      const gemText = await analyzeImageWithGeminiFallback(base64Image, prompt);
+      return gemText || '⚠️ El modelo no devolvió análisis de imagen.';
     }
 
     return String(message.content);
   } catch (error) {
     console.error('❌ Excepción al analizar imagen:', error);
-    return '⚠️ Excepción inesperada al procesar la imagen.';
+    const gemText = await analyzeImageWithGeminiFallback(base64Image, prompt);
+    return gemText || '⚠️ Excepción inesperada al procesar la imagen.';
   }
 }
 
@@ -281,7 +308,7 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
       `- Respuestas con voz: Si activas /modo, te hablo de vuelta con nota de voz.\n` +
       `- Análisis visual: Pásame una foto o video y te canto la zona de qué hay ahí.\n` +
       `- Memoria persistente: Me acuerdo de todo lo que hablamos y lo guardo en Bloc de notas.\n` +
-      `- Herramientas MCP: 60 herramientas listas para meterle mano al GitHub y al sistema.\n\n` +
+      `- Herramientas MCP: conectadas dinámicamente con GitHub, Supabase y n8n cloud.\n\n` +
       `⚙️ Comandos del sistema:\n` +
       `/status - Diagnóstico completo del sistema\n` +
       `/modo - Prender o apagar respuestas con audio\n` +
@@ -301,7 +328,7 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
       `3. Análisis visual: Sube cualquier foto o video y te digo con lujo de detalles qué se ve.\n` +
       `4. Control manual: Si necesitas frenar el bucle, dale /pause y cuando quieras seguir le das /resume.\n` +
       `5. Borrón y cuenta nueva: Escribe /clear para reiniciar la charla desde cero.\n` +
-      `6. Diagnóstico: Con /status ves el modelo activo, la memoria y las 60 herramientas MCP.`;
+      `6. Diagnóstico: Con /status ves el modelo activo, la memoria y las herramientas activas.`;
 
     await ctx.reply(help);
   });
@@ -311,7 +338,8 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
     const isVoice = userVoiceMode.get(userId) || false;
     const inCloud = isCloudEnvironment();
     const mcpTools = await mcpManager.listAllowedTools().catch(() => []);
-    const hasGmail = Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
+    const hasGmail = hasActiveGmailConfig();
+    const hasN8n = hasActiveN8nConfig();
 
     const statusMsg = `📊 Diagnóstico del Sistema Centinela\n\n` +
       `- Estado: ${isBotPaused ? '⏸️ Pausado (Modo manual activado)' : '▶️ 100% Activo'}\n` +
@@ -321,7 +349,8 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
       `- Transcripción de audio (STT): Groq Whisper (${config.GROQ_MODEL})\n` +
       `- Síntesis de voz (TTS): ${config.ELEVENLABS_API_KEY ? 'ElevenLabs activo' : 'Solo texto por ahora'}\n` +
       `- Memoria: ${config.DATABASE_PROVIDER.toUpperCase()}${inCloud ? ' (solo nube)' : ' + respaldo local'}\n` +
-      `- Gmail: ${hasGmail ? 'Conectado (solo local)' : 'Desactivado en este entorno'}\n` +
+      `- Gmail: ${hasGmail ? (inCloud ? 'Conectado en la nube' : 'Conectado (local)') : 'Sin configurar en este entorno'}\n` +
+      `- n8n Cloud: ${hasN8n ? 'Conectado' : 'Pendiente de configurar URL/token cloud'}\n` +
       `- Herramientas MCP activas: ${mcpTools.length}\n` +
       `- Modo de respuesta: ${isVoice ? '🎙️ Voz y texto prendido' : '💬 Solo texto'}\n` +
       `- Seguridad: Lista blanca activa (${config.ALLOWED_TELEGRAM_USER_ID.join(', ')})`;
@@ -399,7 +428,7 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
     }
 
     try {
-      await ctx.replyWithChatAction('typing');
+      await ctx.replyWithChatAction('typing').catch(() => {});
 
       // Descargar archivo de voz de Telegram
       const file = await ctx.getFile();

@@ -1,5 +1,5 @@
 import { ToolDefinition } from './types.js';
-import { discoverSkills, readSkillContent } from '../skills/loader.js';
+import { listEnabledSkills, readSkillContent } from '../skills/loader.js';
 
 export const skillTools: ToolDefinition[] = [
   {
@@ -10,7 +10,7 @@ export const skillTools: ToolDefinition[] = [
       properties: {
         name: {
           type: 'string',
-          description: 'Nombre de la habilidad a consultar (ej: "memoria-clientes", "permissioned-github", "youtube-dev-researcher").',
+          description: 'Nombre de la habilidad a consultar (ej: "memoria-clientes", "n8n-asistente", "generacion-edicion-imagenes").',
         },
       },
       required: ['name'],
@@ -20,7 +20,7 @@ export const skillTools: ToolDefinition[] = [
       if (content) {
         return content;
       }
-      const available = discoverSkills().map((s) => s.name).join(', ') || 'ninguna';
+      const available = listEnabledSkills().map((s) => s.name).join(', ') || 'ninguna';
       return `⚠️ No se encontró la skill "${args.name}". Habilidades disponibles: ${available}`;
     },
   },

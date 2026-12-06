@@ -68,9 +68,14 @@ function isSkillEnabledForRuntime(skill: SkillMeta): boolean {
   return true;
 }
 
+/** Lista las habilidades habilitadas para el entorno actual (nube o local). */
+export function listEnabledSkills(): SkillMeta[] {
+  return discoverSkills().filter(isSkillEnabledForRuntime);
+}
+
 /** Devuelve un resumen compacto de las skills activas para el prompt del sistema. */
 export function buildSkillsPromptSection(): string {
-  const skills = discoverSkills().filter(isSkillEnabledForRuntime);
+  const skills = listEnabledSkills();
   if (skills.length === 0) return '';
 
   const lines = skills.map((s) => `- ${s.name}: ${s.description}`);
