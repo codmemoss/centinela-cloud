@@ -48,7 +48,4 @@ services:
         sync: false
       - key: SUPABASE_MCP_TOKEN
         sync: false
-      - key: GMAIL_USER
-        sync: false
-      - key: GMAIL_APP_PASSWORD
-        sync: false
+      # Nota: GMAIL_USER y GMAIL_APP_PASSWORD no se declaran ni suben a la nube; permanecen solo en local.

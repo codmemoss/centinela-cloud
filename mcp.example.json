@@ -27,10 +27,17 @@
         ]
       }
     },
+    "n8n": {
+      "type": "http",
+      "url": "${N8N_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${N8N_MCP_TOKEN}"
+      }
+    },
     "filesystem": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:/Users/MiPc/Desktop/Nueva carpeta/PROYECTOS"]
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
     }
   },
   "policy": {

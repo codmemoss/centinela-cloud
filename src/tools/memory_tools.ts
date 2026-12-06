@@ -1,5 +1,5 @@
 import { ToolDefinition } from './types.js';
-import { getMemoryStore } from '../memory/memory.js';
+import { getMemoryStore, getSharedMemoryUserId } from '../memory/memory.js';
 
 export const memoryTools: ToolDefinition[] = [
   {
@@ -31,14 +31,15 @@ export const memoryTools: ToolDefinition[] = [
     },
     execute: async (args, context) => {
       const memory = getMemoryStore();
+      const ownerId = getSharedMemoryUserId(context.userId);
       const category = args.category || 'general';
       const dateLabel = new Date().toLocaleDateString('es-ES');
       const newEntry = `${args.value} [categoría: ${category} | ${dateLabel}]`;
 
       try {
-        const existing = args.replace ? null : await memory.getMemory(context.userId, args.key);
+        const existing = args.replace ? null : await memory.getMemory(ownerId, args.key);
         const finalValue = existing ? `${existing} ; ${newEntry}` : newEntry;
-        await memory.setMemory(context.userId, args.key, finalValue);
+        await memory.setMemory(ownerId, args.key, finalValue);
         return `✅ Recuerdo guardado para "${args.key}": ${finalValue}`;
       } catch (err: any) {
         return `❌ Error al guardar en memoria: ${err.message}`;
@@ -61,8 +62,9 @@ export const memoryTools: ToolDefinition[] = [
     },
     execute: async (args, context) => {
       const memory = getMemoryStore();
+      const ownerId = getSharedMemoryUserId(context.userId);
       try {
-        const matches = await memory.searchMemory(context.userId, args.query);
+        const matches = await memory.searchMemory(ownerId, args.query);
         if (matches.length === 0) {
           return `ℹ️ No encontré registros que coincidan con "${args.query}".`;
         }
@@ -87,12 +89,13 @@ export const memoryTools: ToolDefinition[] = [
     },
     execute: async (args, context) => {
       const memory = getMemoryStore();
+      const ownerId = getSharedMemoryUserId(context.userId);
       try {
-        const val = await memory.getMemory(context.userId, args.key);
+        const val = await memory.getMemory(ownerId, args.key);
         if (val) {
           return `📌 Memoria encontrada para "${args.key}": ${val}`;
         }
-        const fuzzy = await memory.searchMemory(context.userId, args.key);
+        const fuzzy = await memory.searchMemory(ownerId, args.key);
         if (fuzzy.length > 0) {
           return fuzzy.map((m) => `📌 [${m.key}]: ${m.value}`).join('\n');
         }
@@ -111,8 +114,9 @@ export const memoryTools: ToolDefinition[] = [
     },
     execute: async (_args, context) => {
       const memory = getMemoryStore();
+      const ownerId = getSharedMemoryUserId(context.userId);
       try {
-        const all = await memory.listMemories(context.userId);
+        const all = await memory.listMemories(ownerId);
         const filtered = all.filter((e) => !e.key.startsWith('autonomous:') && !e.key.startsWith('system:'));
         if (filtered.length === 0) {
           return 'ℹ️ Todavía no hay clientes ni recuerdos personales guardados.';

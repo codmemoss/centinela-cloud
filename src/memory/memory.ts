@@ -1,5 +1,5 @@
 import { ChatMessage, IMemoryStore, MemoryEntry } from './types.js';
-import { config, supabaseKey } from '../config/env.js';
+import { config, isCloudEnvironment, supabaseKey } from '../config/env.js';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import fs from 'fs';
 import path from 'path';
@@ -272,11 +272,11 @@ export class PersistentFileStore implements IMemoryStore {
  * Almacén híbrido de Supabase con fallback transparente a almacenamiento local.
  */
 export class SupabaseMemoryStore implements IMemoryStore {
-  private fallbackStore: PersistentFileStore;
+  private fallbackStore: PersistentFileStore | null = null;
   private client: SupabaseClient | null = null;
+  private readonly disableDiskInCloud: boolean;
 
   constructor() {
-    this.fallbackStore = new PersistentFileStore();
     if (config.SUPABASE_URL && supabaseKey) {
       try {
         this.client = createClient(config.SUPABASE_URL, supabaseKey, {
@@ -286,11 +286,24 @@ export class SupabaseMemoryStore implements IMemoryStore {
         console.error('No se pudo inicializar cliente Supabase:', err);
       }
     }
+    this.disableDiskInCloud = isCloudEnvironment() && Boolean(this.client);
+    if (!this.disableDiskInCloud) {
+      this.fallbackStore = new PersistentFileStore();
+    } else {
+      console.log('☁️ Memoria Supabase activa en modo nube (sin escritura de archivos locales).');
+    }
+  }
+
+  private getFallback(): PersistentFileStore {
+    if (!this.fallbackStore) {
+      this.fallbackStore = new PersistentFileStore();
+    }
+    return this.fallbackStore;
   }
 
   async getHistory(userId: string, limit: number = 10): Promise<ChatMessage[]> {
     if (!this.client) {
-      return this.fallbackStore.getHistory(userId, limit);
+      return this.getFallback().getHistory(userId, limit);
     }
 
     try {
@@ -302,7 +315,7 @@ export class SupabaseMemoryStore implements IMemoryStore {
         .limit(limit);
 
       if (error || !data) {
-        return this.fallbackStore.getHistory(userId, limit);
+        return this.disableDiskInCloud ? [] : this.getFallback().getHistory(userId, limit);
       }
 
       return data.reverse().map((row: any) => ({
@@ -311,12 +324,14 @@ export class SupabaseMemoryStore implements IMemoryStore {
         timestamp: row.created_at,
       }));
     } catch {
-      return this.fallbackStore.getHistory(userId, limit);
+      return this.disableDiskInCloud ? [] : this.getFallback().getHistory(userId, limit);
     }
   }
 
   async addMessage(userId: string, role: 'user' | 'model' | 'system', content: string): Promise<void> {
-    await this.fallbackStore.addMessage(userId, role, content);
+    if (!this.disableDiskInCloud) {
+      await this.getFallback().addMessage(userId, role, content);
+    }
 
     if (!this.client) return;
 
@@ -346,20 +361,22 @@ export class SupabaseMemoryStore implements IMemoryStore {
         console.warn('[Supabase] Error al guardar mensaje:', msgError.message);
       }
     } catch (err) {
-      console.warn('[Supabase] Excepción al guardar mensaje (respaldado en disco):', err);
+      console.warn('[Supabase] Excepción al guardar mensaje:', err);
     }
   }
 
   async clearHistory(userId: string): Promise<void> {
-    await this.fallbackStore.clearHistory(userId);
+    if (!this.disableDiskInCloud) {
+      await this.getFallback().clearHistory(userId);
+    }
     if (!this.client) return;
     try {
       await this.client.from('centinela_messages').delete().eq('user_id', userId);
-    } catch {}
+    } catch { }
   }
 
   async getMemory(userId: string, key: string): Promise<string | null> {
-    if (!this.client) return this.fallbackStore.getMemory(userId, key);
+    if (!this.client) return this.getFallback().getMemory(userId, key);
     try {
       const { data, error } = await this.client
         .from('centinela_memory')
@@ -370,12 +387,14 @@ export class SupabaseMemoryStore implements IMemoryStore {
       if (!error && data?.value) {
         return data.value;
       }
-    } catch {}
-    return this.fallbackStore.getMemory(userId, key);
+    } catch { }
+    return this.disableDiskInCloud ? null : this.getFallback().getMemory(userId, key);
   }
 
   async setMemory(userId: string, key: string, value: string): Promise<void> {
-    await this.fallbackStore.setMemory(userId, key, value);
+    if (!this.disableDiskInCloud) {
+      await this.getFallback().setMemory(userId, key, value);
+    }
     if (!this.client) return;
     try {
       const { error } = await this.client.from('centinela_memory').upsert(
@@ -396,7 +415,7 @@ export class SupabaseMemoryStore implements IMemoryStore {
   }
 
   async listMemories(userId: string): Promise<MemoryEntry[]> {
-    if (!this.client) return this.fallbackStore.listMemories(userId);
+    if (!this.client) return this.getFallback().listMemories(userId);
     try {
       const { data, error } = await this.client
         .from('centinela_memory')
@@ -409,7 +428,7 @@ export class SupabaseMemoryStore implements IMemoryStore {
     } catch (err) {
       console.warn('[Supabase] Error al listar memoria:', err);
     }
-    return this.fallbackStore.listMemories(userId);
+    return this.disableDiskInCloud ? [] : this.getFallback().listMemories(userId);
   }
 
   async searchMemory(userId: string, query: string): Promise<MemoryEntry[]> {
@@ -428,12 +447,25 @@ export class SupabaseMemoryStore implements IMemoryStore {
       const haystack = normalize(`${entry.key} ${entry.value}`);
       return tokens.every((tok) => haystack.includes(tok));
     });
-    if (remoteMatches.length > 0) return remoteMatches;
-    return this.fallbackStore.searchMemory(userId, query);
+    if (remoteMatches.length > 0 || this.disableDiskInCloud) return remoteMatches;
+    return this.getFallback().searchMemory(userId, query);
   }
 }
 
 let activeStore: IMemoryStore | null = null;
+
+/**
+ * Unifica las fichas de memoria y contactos entre todos los IDs autorizados de
+ * Luis Guillermo usando el ID principal (`ALLOWED_TELEGRAM_USER_ID[0]`),
+ * conservando así los registros previos sin duplicar libretas.
+ */
+export function getSharedMemoryUserId(userId: string): string {
+  const authorized = config.ALLOWED_TELEGRAM_USER_ID;
+  if (authorized.length > 0 && authorized.includes(userId)) {
+    return authorized[0];
+  }
+  return userId;
+}
 
 export function getMemoryStore(): IMemoryStore {
   if (!activeStore) {

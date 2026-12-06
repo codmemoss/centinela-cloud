@@ -314,12 +314,76 @@ async function withImapClient(fn) {
   }
 }
 
-async function resolveTrashPath(client) {
+function isSelectableMailbox(mailbox) {
+  return !(mailbox.flags && mailbox.flags.has('\\Noselect'));
+}
+
+function normalizeFolderKey(folder) {
+  return String(folder || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function findMailboxByAlias(mailboxes, normalized) {
+  const selectable = mailboxes.filter(isSelectableMailbox);
+  const aliasMatchers = [
+    { keys: ['inbox', 'recibidos', 'bandeja', 'bandeja de entrada'], specialUse: '\\Inbox', pattern: /^inbox$/i },
+    { keys: ['spam', 'junk', 'correo no deseado', 'no deseado'], specialUse: '\\Junk', pattern: /spam|junk|no deseado/i },
+    { keys: ['trash', 'papelera', 'eliminados', 'basura'], specialUse: '\\Trash', pattern: /papelera|trash/i },
+    { keys: ['sent', 'enviados'], specialUse: '\\Sent', pattern: /enviados|sent/i },
+    { keys: ['drafts', 'borradores'], specialUse: '\\Drafts', pattern: /borradores|drafts/i },
+    { keys: ['starred', 'destacados', 'estrella', 'con estrella'], specialUse: '\\Flagged', pattern: /destacados|starred/i },
+    { keys: ['important', 'importantes'], specialUse: '\\Important', pattern: /importantes|important/i },
+    { keys: ['todos', 'all mail', 'all_mail', 'archivo'], specialUse: '\\All', pattern: /todos|all mail/i },
+  ];
+
+  for (const matcher of aliasMatchers) {
+    if (matcher.keys.includes(normalized)) {
+      if (matcher.specialUse === '\\Inbox') {
+        return selectable.find((m) => /^inbox$/i.test(m.path)) ?? selectable.find((m) => m.specialUse === '\\Inbox');
+      }
+      return (
+        selectable.find((m) => m.specialUse === matcher.specialUse) ??
+        selectable.find((m) => matcher.pattern.test(m.path) || matcher.pattern.test(m.name))
+      );
+    }
+  }
+
+  return (
+    selectable.find((m) => normalizeFolderKey(m.path) === normalized) ??
+    selectable.find((m) => normalizeFolderKey(m.name) === normalized) ??
+    selectable.find((m) => normalizeFolderKey(m.path.replace(/^\[gmail\]\//i, '')) === normalized)
+  );
+}
+
+async function resolveTargetMailboxes(client, folderArg) {
   const mailboxes = await client.list();
-  const trashBox =
-    mailboxes.find((m) => m.specialUse === '\\Trash') ??
-    mailboxes.find((m) => /papelera|trash/i.test(m.path));
-  return trashBox?.path || '[Gmail]/Papelera';
+  const selectable = mailboxes.filter(isSelectableMailbox);
+  const trashPath = findMailboxByAlias(selectable, 'trash')?.path || '[Gmail]/Papelera';
+  const normalized = normalizeFolderKey(folderArg);
+
+  if (!normalized || normalized === 'inbox' || normalized === 'recibidos' || normalized === 'bandeja' || normalized === 'bandeja de entrada') {
+    return { paths: ['INBOX'], isAllFolders: false, trashPath };
+  }
+
+  if (normalized === 'all' || normalized === 'todas' || normalized === 'todas las carpetas' || normalized === 'everywhere') {
+    const allMail = findMailboxByAlias(selectable, 'todos')?.path;
+    const spam = findMailboxByAlias(selectable, 'spam')?.path;
+    const sent = findMailboxByAlias(selectable, 'sent')?.path;
+    const drafts = findMailboxByAlias(selectable, 'drafts')?.path;
+    const candidates = allMail ? [allMail, spam, trashPath] : ['INBOX', sent, drafts, spam, trashPath];
+    return { paths: Array.from(new Set(candidates.filter(Boolean))), isAllFolders: true, trashPath };
+  }
+
+  const matched = findMailboxByAlias(selectable, normalized);
+  if (!matched) {
+    const available = selectable.map((m) => m.path).join(', ');
+    throw new Error(`No se encontró la carpeta "${folderArg}". Disponibles: ${available}`);
+  }
+  return { paths: [matched.path], isAllFolders: false, trashPath };
 }
 
 function buildSearchCriteria(query) {
@@ -331,34 +395,53 @@ function buildSearchCriteria(query) {
   return { or: [{ subject: q }, { from: q }, { body: q }] };
 }
 
+async function handleFolders() {
+  const folders = await withImapClient(async (client) => {
+    const mailboxes = await client.list();
+    return mailboxes.filter(isSelectableMailbox).map((m) => ({
+      path: m.path,
+      name: m.name,
+      specialUse: m.specialUse || null,
+    }));
+  });
+  console.log(JSON.stringify({ count: folders.length, folders }, null, 2));
+}
+
 async function handleList(options) {
   const query = typeof options.query === 'string' ? options.query.trim() : '';
+  const folder = typeof options.folder === 'string' ? options.folder.trim() : undefined;
   const maxRaw = Number(options.max ?? 20);
   const max = Number.isFinite(maxRaw) ? Math.min(Math.max(Math.trunc(maxRaw), 1), 100) : 20;
 
   const emails = await withImapClient(async (client) => {
-    const lock = await client.getMailboxLock('INBOX');
-    try {
-      const uids = (await client.search(buildSearchCriteria(query), { uid: true })) || [];
-      const recentUids = [...uids].sort((a, b) => b - a).slice(0, max);
-      if (recentUids.length === 0) return [];
+    const resolved = await resolveTargetMailboxes(client, folder);
+    const items = [];
+    for (const mailboxPath of resolved.paths) {
+      const lock = await client.getMailboxLock(mailboxPath);
+      try {
+        const uids = (await client.search(buildSearchCriteria(query), { uid: true })) || [];
+        const recentUids = [...uids].sort((a, b) => b - a).slice(0, max);
+        if (recentUids.length === 0) continue;
 
-      const items = [];
-      for await (const msg of client.fetch(recentUids, { envelope: true, flags: true, labels: true }, { uid: true })) {
-        items.push({
-          uid: msg.uid,
-          from: msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido',
-          subject: msg.envelope?.subject || '(sin asunto)',
-          date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : null,
-          flags: Array.from(msg.flags || []),
-          labels: Array.from(msg.labels || []),
-        });
+        for await (const msg of client.fetch(recentUids, { envelope: true, flags: true, labels: true }, { uid: true })) {
+          const rawDate = msg.envelope?.date ? new Date(msg.envelope.date) : null;
+          items.push({
+            uid: msg.uid,
+            folder: mailboxPath,
+            timestamp: rawDate ? rawDate.getTime() : 0,
+            from: msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido',
+            subject: msg.envelope?.subject || '(sin asunto)',
+            date: rawDate ? rawDate.toISOString() : null,
+            flags: Array.from(msg.flags || []),
+            labels: Array.from(msg.labels || []),
+          });
+        }
+      } finally {
+        lock.release();
       }
-      items.sort((a, b) => b.uid - a.uid);
-      return items;
-    } finally {
-      lock.release();
     }
+    items.sort((a, b) => b.timestamp - a.timestamp || b.uid - a.uid);
+    return items.slice(0, max).map(({ timestamp: _ts, ...rest }) => rest);
   });
 
   console.log(JSON.stringify({ count: emails.length, emails }, null, 2));
@@ -370,9 +453,15 @@ async function handleRead(options) {
     process.exit(1);
   }
   const uid = Number(options.uid);
+  const folder = typeof options.folder === 'string' ? options.folder.trim() : undefined;
 
   const email = await withImapClient(async (client) => {
-    const lock = await client.getMailboxLock('INBOX');
+    const resolved = await resolveTargetMailboxes(client, folder);
+    if (resolved.isAllFolders) {
+      throw new Error('El comando read requiere una carpeta concreta (por defecto INBOX) cuando se consulta por UID.');
+    }
+    const targetPath = resolved.paths[0];
+    const lock = await client.getMailboxLock(targetPath);
     try {
       const msg = await client.fetchOne(
         String(uid),
@@ -382,6 +471,7 @@ async function handleRead(options) {
       if (!msg) return null;
       return {
         uid: msg.uid,
+        folder: targetPath,
         from: msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido',
         date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : null,
         subject: msg.envelope?.subject || '(sin asunto)',
@@ -462,10 +552,19 @@ async function handleTrash(options) {
   }
   const uid = Number(options.uid);
   const force = options.force === true;
+  const folder = typeof options.folder === 'string' ? options.folder.trim() : undefined;
 
   const outcome = await withImapClient(async (client) => {
-    const trashPath = await resolveTrashPath(client);
-    const lock = await client.getMailboxLock('INBOX');
+    const resolved = await resolveTargetMailboxes(client, folder);
+    if (resolved.isAllFolders) {
+      throw new Error('El comando trash requiere una carpeta concreta (por defecto INBOX), no "todas".');
+    }
+    const targetPath = resolved.paths[0];
+    const trashPath = resolved.trashPath;
+    if (targetPath === trashPath) {
+      throw new Error(`El correo en ${trashPath} ya está en la papelera.`);
+    }
+    const lock = await client.getMailboxLock(targetPath);
     try {
       const msg = await client.fetchOne(String(uid), { envelope: true, flags: true, labels: true }, { uid: true });
       if (!msg) {
@@ -642,13 +741,14 @@ async function handleSend(options) {
 }
 
 function printUsage() {
-  console.error('Comandos disponibles: list, read, important, star, trash, draft, send');
+  console.error('Comandos disponibles: folders, list, read, important, star, trash, draft, send');
   console.error('Ejemplos:');
-  console.error('  node scripts/gmail.mjs list --query "is:important" --max 10');
-  console.error('  node scripts/gmail.mjs read --uid 123');
+  console.error('  node scripts/gmail.mjs folders');
+  console.error('  node scripts/gmail.mjs list --query "is:important" --max 10 [--folder spam|todas]');
+  console.error('  node scripts/gmail.mjs read --uid 123 [--folder spam]');
   console.error('  node scripts/gmail.mjs important --uid 123 --on');
   console.error('  node scripts/gmail.mjs star --uid 123 --off');
-  console.error('  node scripts/gmail.mjs trash --uid 123 [--force]');
+  console.error('  node scripts/gmail.mjs trash --uid 123 [--folder spam] [--force]');
   console.error('  node scripts/gmail.mjs draft --to usuario@gmail.com --subject "Hola" --body "Texto"');
   console.error('  node scripts/gmail.mjs send --confirm <token>');
 }
@@ -657,6 +757,9 @@ export async function main(argv = process.argv.slice(2)) {
   const { command, options } = parseCliArgs(argv);
 
   switch (command) {
+    case 'folders':
+      await handleFolders();
+      break;
     case 'list':
       await handleList(options);
       break;

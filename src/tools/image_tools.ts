@@ -131,7 +131,14 @@ export const imageTools: ToolDefinition[] = [
     execute: async (args, context) => {
       try {
         const memory = getMemoryStore();
-        const lastPhotoUrl = await memory.getMemory(context.userId, 'system:lastPhotoUrl');
+        const lastPhotoPath = await memory.getMemory(context.userId, 'system:lastPhotoPath');
+        const legacyPhotoUrl = lastPhotoPath
+          ? null
+          : await memory.getMemory(context.userId, 'system:lastPhotoUrl');
+        const tokenForPhoto = config.TELEGRAM_LOCAL_BOT_TOKEN?.trim() || config.TELEGRAM_BOT_TOKEN;
+        const lastPhotoUrl = lastPhotoPath
+          ? `https://api.telegram.org/file/bot${tokenForPhoto}/${lastPhotoPath}`
+          : legacyPhotoUrl;
         if (!lastPhotoUrl) {
           return '⚠️ No tengo ninguna foto reciente tuya guardada para editar. Mándame primero la foto por Telegram y dime qué cambio quieres hacerle.';
         }

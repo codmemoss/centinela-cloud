@@ -6,6 +6,9 @@ dotenv.config();
 const envSchema = z.object({
   // Telegram Bot
   TELEGRAM_BOT_TOKEN: z.string().min(1, 'TELEGRAM_BOT_TOKEN es obligatorio'),
+  TELEGRAM_LOCAL_BOT_TOKEN: z.string().optional(),
+  ALLOW_LOCAL_WEBHOOK_OVERRIDE: z.string().optional(),
+  RENDER_EXTERNAL_URL: z.string().optional(),
   ALLOWED_TELEGRAM_USER_ID: z
     .string()
     .min(1, 'ALLOWED_TELEGRAM_USER_ID es obligatorio')
@@ -13,7 +16,7 @@ const envSchema = z.object({
 
   // Inferencia en la nube: OpenRouter (preferente) o Gemini directo
   OPENROUTER_API_KEY: z.string().optional(),
-  DEFAULT_MODEL: z.string().default('google/gemini-2.5-flash'),
+  DEFAULT_MODEL: z.string().default('nvidia/nemotron-3.5-lightning:free'),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default('gemini-3-flash-preview'),
 
@@ -35,6 +38,9 @@ const envSchema = z.object({
   GITHUB_PERSONAL_ACCESS_TOKEN: z.string().optional(),
   GMAIL_USER: z.string().optional(),
   GMAIL_APP_PASSWORD: z.string().optional(),
+  N8N_MCP_URL: z.string().optional(),
+  N8N_MCP_TOKEN: z.string().optional(),
+  N8N_WEBHOOK_SECRET: z.string().optional(),
 
   // App
   PORT: z.coerce.number().default(3000),
@@ -63,12 +69,15 @@ export const config: Config = result.success
   ? result.data
   : {
       TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN || '',
+      TELEGRAM_LOCAL_BOT_TOKEN: process.env.TELEGRAM_LOCAL_BOT_TOKEN,
+      ALLOW_LOCAL_WEBHOOK_OVERRIDE: process.env.ALLOW_LOCAL_WEBHOOK_OVERRIDE,
+      RENDER_EXTERNAL_URL: process.env.RENDER_EXTERNAL_URL,
       ALLOWED_TELEGRAM_USER_ID: (process.env.ALLOWED_TELEGRAM_USER_ID || '')
         .split(',')
         .map((id) => id.trim())
         .filter(Boolean),
       OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
-      DEFAULT_MODEL: process.env.DEFAULT_MODEL || 'google/gemini-2.5-flash',
+      DEFAULT_MODEL: process.env.DEFAULT_MODEL || 'nvidia/nemotron-3.5-lightning:free',
       GEMINI_API_KEY: process.env.GEMINI_API_KEY,
       GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-3-flash-preview',
       GROQ_API_KEY: process.env.GROQ_API_KEY,
@@ -83,6 +92,9 @@ export const config: Config = result.success
       GITHUB_PERSONAL_ACCESS_TOKEN: process.env.GITHUB_PERSONAL_ACCESS_TOKEN,
       GMAIL_USER: process.env.GMAIL_USER,
       GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD,
+      N8N_MCP_URL: process.env.N8N_MCP_URL,
+      N8N_MCP_TOKEN: process.env.N8N_MCP_TOKEN,
+      N8N_WEBHOOK_SECRET: process.env.N8N_WEBHOOK_SECRET,
       PORT: Number(process.env.PORT ?? 3000),
       NODE_ENV: process.env.NODE_ENV || 'development',
     };
@@ -96,3 +108,15 @@ export const missingRequired: string[] = [
   ...(config.ALLOWED_TELEGRAM_USER_ID.length > 0 ? [] : ['ALLOWED_TELEGRAM_USER_ID']),
   ...(hasInference ? [] : ['OPENROUTER_API_KEY | GEMINI_API_KEY']),
 ];
+
+/** Determina de forma centralizada si el proceso corre en producción cloud (Render, HF, Docker prod). */
+export function isCloudEnvironment(): boolean {
+  return (
+    config.NODE_ENV === 'production' ||
+    Boolean(process.env.SPACE_ID) ||
+    Boolean(process.env.RENDER) ||
+    Boolean(process.env.FLY_APP_NAME) ||
+    Boolean(process.env.KOYEB_APP_NAME) ||
+    process.env.CENTINELA_TLS === '0'
+  );
+}

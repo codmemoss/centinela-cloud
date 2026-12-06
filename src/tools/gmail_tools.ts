@@ -2,7 +2,7 @@ import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
 import { ToolDefinition } from './types.js';
 import { config } from '../config/env.js';
-import { getMemoryStore } from '../memory/memory.js';
+import { getMemoryStore, getSharedMemoryUserId } from '../memory/memory.js';
 
 function getGmailCredentials(): { user: string; pass: string } {
   const user = config.GMAIL_USER?.trim();
@@ -34,12 +34,101 @@ async function withImapClient<T>(fn: (client: ImapFlow) => Promise<T>): Promise<
   }
 }
 
-async function resolveTrashPath(client: ImapFlow): Promise<string> {
+function isSelectableMailbox(mailbox: { flags?: Set<string> }): boolean {
+  return !(mailbox.flags?.has('\\Noselect') ?? false);
+}
+
+export function normalizeFolderKey(folder?: string): string {
+  return String(folder || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+interface MailboxInfo {
+  path: string;
+  name: string;
+  specialUse?: string;
+  flags?: Set<string>;
+}
+
+function findMailboxByAlias(mailboxes: MailboxInfo[], normalized: string): MailboxInfo | undefined {
+  const selectable = mailboxes.filter(isSelectableMailbox);
+
+  const aliasMatchers: Array<{ keys: string[]; specialUse: string; pattern: RegExp }> = [
+    { keys: ['inbox', 'recibidos', 'bandeja', 'bandeja de entrada'], specialUse: '\\Inbox', pattern: /^inbox$/i },
+    { keys: ['spam', 'junk', 'correo no deseado', 'no deseado'], specialUse: '\\Junk', pattern: /spam|junk|no deseado/i },
+    { keys: ['trash', 'papelera', 'eliminados', 'basura'], specialUse: '\\Trash', pattern: /papelera|trash/i },
+    { keys: ['sent', 'enviados'], specialUse: '\\Sent', pattern: /enviados|sent/i },
+    { keys: ['drafts', 'borradores'], specialUse: '\\Drafts', pattern: /borradores|drafts/i },
+    { keys: ['starred', 'destacados', 'estrella', 'con estrella'], specialUse: '\\Flagged', pattern: /destacados|starred/i },
+    { keys: ['important', 'importantes'], specialUse: '\\Important', pattern: /importantes|important/i },
+    { keys: ['todos', 'all mail', 'all_mail', 'archivo'], specialUse: '\\All', pattern: /todos|all mail/i },
+  ];
+
+  for (const matcher of aliasMatchers) {
+    if (matcher.keys.includes(normalized)) {
+      if (matcher.specialUse === '\\Inbox') {
+        return selectable.find((m) => /^inbox$/i.test(m.path)) ?? selectable.find((m) => m.specialUse === '\\Inbox');
+      }
+      return (
+        selectable.find((m) => m.specialUse === matcher.specialUse) ??
+        selectable.find((m) => matcher.pattern.test(m.path) || matcher.pattern.test(m.name))
+      );
+    }
+  }
+
+  return (
+    selectable.find((m) => normalizeFolderKey(m.path) === normalized) ??
+    selectable.find((m) => normalizeFolderKey(m.name) === normalized) ??
+    selectable.find((m) => normalizeFolderKey(m.path.replace(/^\[gmail\]\//i, '')) === normalized)
+  );
+}
+
+async function resolveTargetMailboxes(
+  client: ImapFlow,
+  folderArg?: string,
+): Promise<{ paths: string[]; isAllFolders: boolean; trashPath: string; error?: string }> {
   const mailboxes = await client.list();
-  const trashBox =
-    mailboxes.find((m) => m.specialUse === '\\Trash') ??
-    mailboxes.find((m) => /papelera|trash/i.test(m.path));
-  return trashBox?.path || '[Gmail]/Papelera';
+  const selectable = mailboxes.filter(isSelectableMailbox);
+  const trashPath = findMailboxByAlias(selectable, 'trash')?.path || '[Gmail]/Papelera';
+  const normalized = normalizeFolderKey(folderArg);
+
+  if (!normalized || normalized === 'inbox' || normalized === 'recibidos' || normalized === 'bandeja' || normalized === 'bandeja de entrada') {
+    return { paths: ['INBOX'], isAllFolders: false, trashPath };
+  }
+
+  if (
+    normalized === 'all' ||
+    normalized === 'todas' ||
+    normalized === 'todas las carpetas' ||
+    normalized === 'everywhere'
+  ) {
+    const allMail = findMailboxByAlias(selectable, 'todos')?.path;
+    const spam = findMailboxByAlias(selectable, 'spam')?.path;
+    const sent = findMailboxByAlias(selectable, 'sent')?.path;
+    const drafts = findMailboxByAlias(selectable, 'drafts')?.path;
+    const candidates = allMail
+      ? [allMail, spam, trashPath]
+      : ['INBOX', sent, drafts, spam, trashPath];
+    const uniquePaths = Array.from(new Set(candidates.filter((p): p is string => Boolean(p))));
+    return { paths: uniquePaths, isAllFolders: true, trashPath };
+  }
+
+  const matched = findMailboxByAlias(selectable, normalized);
+  if (!matched) {
+    const available = selectable.map((m) => m.path).join(', ');
+    return {
+      paths: [],
+      isAllFolders: false,
+      trashPath,
+      error: `⚠️ No encontré la carpeta "${folderArg}". Carpetas disponibles: ${available}`,
+    };
+  }
+
+  return { paths: [matched.path], isAllFolders: false, trashPath };
 }
 
 function sanitizeTelegramError(err: unknown): string {
@@ -218,7 +307,16 @@ function classifyUrgency(subject: string, preview: string, from: string): Urgenc
 }
 
 function formatByUrgency(
-  items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }>,
+  items: Array<{
+    uid: number;
+    from: string;
+    subject: string;
+    date: string;
+    preview: string;
+    urgency: UrgencyLevel;
+    folder?: string;
+  }>,
+  showFolder = false,
 ): string {
   const groups: Record<UrgencyLevel, typeof items> = {
     URGENTE: items.filter((i) => i.urgency === 'URGENTE'),
@@ -226,24 +324,18 @@ function formatByUrgency(
     BAJA: items.filter((i) => i.urgency === 'BAJA'),
   };
 
+  const formatItem = (m: (typeof items)[number]) =>
+    `• De: ${m.from} (${m.date})${showFolder && m.folder ? `\n  Carpeta: ${m.folder}` : ''}\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`;
+
   const sections: string[] = [];
   if (groups.URGENTE.length > 0) {
-    sections.push(
-      `🔴 URGENTE (${groups.URGENTE.length}):\n` +
-        groups.URGENTE.map((m) => `• De: ${m.from} (${m.date})\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n\n'),
-    );
+    sections.push(`🔴 URGENTE (${groups.URGENTE.length}):\n` + groups.URGENTE.map(formatItem).join('\n\n'));
   }
   if (groups.MEDIA.length > 0) {
-    sections.push(
-      `🟡 PRIORIDAD MEDIA (${groups.MEDIA.length}):\n` +
-        groups.MEDIA.map((m) => `• De: ${m.from} (${m.date})\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n\n'),
-    );
+    sections.push(`🟡 PRIORIDAD MEDIA (${groups.MEDIA.length}):\n` + groups.MEDIA.map(formatItem).join('\n\n'));
   }
   if (groups.BAJA.length > 0) {
-    sections.push(
-      `🟢 BAJA / INFORMATIVO (${groups.BAJA.length}):\n` +
-        groups.BAJA.map((m) => `• De: ${m.from} (${m.date})\n  Asunto: ${m.subject}\n  Resumen: ${m.preview}`).join('\n\n'),
-    );
+    sections.push(`🟢 BAJA / INFORMATIVO (${groups.BAJA.length}):\n` + groups.BAJA.map(formatItem).join('\n\n'));
   }
   return sections.join('\n\n');
 }
@@ -313,9 +405,36 @@ export async function checkNewUnreadEmailsAndNotify(
 
 export const gmailTools: ToolDefinition[] = [
   {
+    name: 'list_gmail_folders',
+    description:
+      'Lista las carpetas y etiquetas disponibles en la cuenta Gmail de Luis Guillermo (por ejemplo INBOX, Spam, Papelera, Enviados, Borradores o Todos). Úsala solo cuando Luis Guillermo pregunte por sus carpetas o necesites confirmar el nombre exacto de una carpeta.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+    execute: async () => {
+      try {
+        return await withImapClient(async (client) => {
+          const mailboxes = await client.list();
+          const selectable = mailboxes.filter(isSelectableMailbox);
+          if (selectable.length === 0) {
+            return 'ℹ️ No se encontraron carpetas seleccionables en Gmail.';
+          }
+          const lines = selectable.map((m) => {
+            const tag = m.specialUse ? ` [${m.specialUse}]` : '';
+            return `• ${m.path}${tag}`;
+          });
+          return `📁 Carpetas disponibles en Gmail (${selectable.length}):\n${lines.join('\n')}`;
+        });
+      } catch (err: any) {
+        return `❌ Error al listar carpetas de Gmail: ${err.message}`;
+      }
+    },
+  },
+  {
     name: 'read_gmail',
     description:
-      'Lee los correos más recientes (o solo los no leídos) de la bandeja de entrada de Gmail de Luis Guillermo.',
+      'Lee los correos más recientes (o solo los no leídos) de Gmail. Por defecto revisa solo INBOX; usa "folder" únicamente cuando Luis Guillermo pida revisar otra carpeta (ej: "spam", "papelera", "enviados", "todos" o "todas" para revisar todas las carpetas).',
     parameters: {
       type: 'object',
       properties: {
@@ -327,44 +446,75 @@ export const gmailTools: ToolDefinition[] = [
           type: 'boolean',
           description: 'Si es true, devuelve solo correos no leídos.',
         },
+        folder: {
+          type: 'string',
+          description:
+            'Carpeta opcional a consultar solo cuando se pida explícitamente: "INBOX" (por defecto), "spam", "papelera", "enviados", "borradores", "todos", "todas" (todas las carpetas) o nombre de etiqueta.',
+        },
       },
     },
     execute: async (args) => {
       try {
         const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
+        const folderArg = typeof args.folder === 'string' ? args.folder.trim() : undefined;
+
         return await withImapClient(async (client) => {
-          const lock = await client.getMailboxLock('INBOX');
-          try {
-            const criteria = args.unreadOnly ? { seen: false } : { all: true };
-            const uids = await client.search(criteria, { uid: true });
-            const recentUids = [...(uids || [])].sort((a, b) => b - a).slice(0, limit);
+          const resolved = await resolveTargetMailboxes(client, folderArg);
+          if (resolved.error) return resolved.error;
 
-            if (recentUids.length === 0) {
-              return args.unreadOnly
-                ? '📭 No tienes correos sin leer en tu bandeja de entrada.'
-                : '📭 La bandeja de entrada está vacía.';
-            }
+          const criteria = args.unreadOnly ? { seen: false } : { all: true };
+          const items: Array<{
+            uid: number;
+            timestamp: number;
+            from: string;
+            subject: string;
+            date: string;
+            preview: string;
+            urgency: UrgencyLevel;
+            folder: string;
+          }> = [];
 
-            const items: Array<{ uid: number; from: string; subject: string; date: string; preview: string; urgency: UrgencyLevel }> = [];
-            for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
-              const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
-              const subject = msg.envelope?.subject || '(sin asunto)';
-              const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
-              const preview = extractPlainPreview(msg.source);
-              items.push({
-                uid: msg.uid,
-                from,
-                subject,
-                date,
-                preview,
-                urgency: classifyUrgency(subject, preview, from),
-              });
+          for (const mailboxPath of resolved.paths) {
+            const lock = await client.getMailboxLock(mailboxPath);
+            try {
+              const uids = await client.search(criteria, { uid: true });
+              const recentUids = [...(uids || [])].sort((a, b) => b - a).slice(0, limit);
+              if (recentUids.length === 0) continue;
+
+              for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
+                const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
+                const subject = msg.envelope?.subject || '(sin asunto)';
+                const rawDate = msg.envelope?.date ? new Date(msg.envelope.date) : null;
+                const date = rawDate ? rawDate.toLocaleString('es-ES') : '';
+                const timestamp = rawDate ? rawDate.getTime() : 0;
+                const preview = extractPlainPreview(msg.source);
+                items.push({
+                  uid: msg.uid,
+                  timestamp,
+                  from,
+                  subject,
+                  date,
+                  preview,
+                  urgency: classifyUrgency(subject, preview, from),
+                  folder: mailboxPath,
+                });
+              }
+            } finally {
+              lock.release();
             }
-            items.sort((a, b) => b.uid - a.uid);
-            return formatByUrgency(items);
-          } finally {
-            lock.release();
           }
+
+          if (items.length === 0) {
+            const scope = resolved.isAllFolders ? 'ninguna carpeta de Gmail' : resolved.paths[0];
+            return args.unreadOnly
+              ? `📭 No tienes correos sin leer en ${scope}.`
+              : `📭 No hay correos en ${scope}.`;
+          }
+
+          items.sort((a, b) => b.timestamp - a.timestamp || b.uid - a.uid);
+          const sliced = items.slice(0, limit);
+          const showFolder = resolved.isAllFolders || resolved.paths[0] !== 'INBOX';
+          return formatByUrgency(sliced, showFolder);
         });
       } catch (err: any) {
         return `❌ Error al leer Gmail: ${err.message}`;
@@ -373,7 +523,8 @@ export const gmailTools: ToolDefinition[] = [
   },
   {
     name: 'search_gmail',
-    description: 'Busca correos en Gmail por remitente, asunto o palabra clave.',
+    description:
+      'Busca correos en Gmail por remitente, asunto o palabra clave. Por defecto busca solo en INBOX; usa "folder" únicamente cuando Luis Guillermo pida buscar en Spam, otra carpeta o en todas las carpetas.',
     parameters: {
       type: 'object',
       properties: {
@@ -383,7 +534,12 @@ export const gmailTools: ToolDefinition[] = [
         },
         limit: {
           type: 'number',
-          description: 'Máximo de resultados (por defecto 5).',
+          description: 'Máximo de resultados (por defecto 5, máximo 15).',
+        },
+        folder: {
+          type: 'string',
+          description:
+            'Carpeta opcional donde buscar solo cuando se pida explícitamente: "INBOX" (por defecto), "spam", "papelera", "enviados", "borradores", "todos", "todas" (todas las carpetas) o nombre de etiqueta.',
         },
       },
       required: ['query'],
@@ -395,35 +551,51 @@ export const gmailTools: ToolDefinition[] = [
           return '⚠️ Debes indicar un texto o palabra clave para buscar en Gmail.';
         }
         const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 15);
+        const folderArg = typeof args.folder === 'string' ? args.folder.trim() : undefined;
 
         return await withImapClient(async (client) => {
-          const lock = await client.getMailboxLock('INBOX');
-          try {
-            const uids = await client.search(
-              { or: [{ subject: q }, { from: q }, { body: q }] },
-              { uid: true },
-            );
-            const recentUids = [...(uids || [])].sort((a, b) => b - a).slice(0, limit);
-            if (recentUids.length === 0) {
-              return `ℹ️ No se encontraron correos que coincidan con "${q}".`;
-            }
+          const resolved = await resolveTargetMailboxes(client, folderArg);
+          if (resolved.error) return resolved.error;
 
-            const results: Array<{ uid: number; line: string }> = [];
-            for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
-              const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
-              const subject = msg.envelope?.subject || '(sin asunto)';
-              const date = msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('es-ES') : '';
-              const preview = extractPlainPreview(msg.source);
-              results.push({
-                uid: msg.uid,
-                line: `- De: ${from} | Fecha: ${date} | Asunto: ${subject}\n  Extracto: ${preview}`,
-              });
+          const showFolder = resolved.isAllFolders || resolved.paths[0] !== 'INBOX';
+          const results: Array<{ uid: number; timestamp: number; line: string }> = [];
+
+          for (const mailboxPath of resolved.paths) {
+            const lock = await client.getMailboxLock(mailboxPath);
+            try {
+              const uids = await client.search(
+                { or: [{ subject: q }, { from: q }, { body: q }] },
+                { uid: true },
+              );
+              const recentUids = [...(uids || [])].sort((a, b) => b - a).slice(0, limit);
+              if (recentUids.length === 0) continue;
+
+              for await (const msg of client.fetch(recentUids, { envelope: true, source: true }, { uid: true })) {
+                const from = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'desconocido';
+                const subject = msg.envelope?.subject || '(sin asunto)';
+                const rawDate = msg.envelope?.date ? new Date(msg.envelope.date) : null;
+                const date = rawDate ? rawDate.toLocaleString('es-ES') : '';
+                const timestamp = rawDate ? rawDate.getTime() : 0;
+                const preview = extractPlainPreview(msg.source);
+                const folderTag = showFolder ? ` | Carpeta: ${mailboxPath}` : '';
+                results.push({
+                  uid: msg.uid,
+                  timestamp,
+                  line: `- De: ${from} | Fecha: ${date}${folderTag} | Asunto: ${subject}\n  Extracto: ${preview}`,
+                });
+              }
+            } finally {
+              lock.release();
             }
-            results.sort((a, b) => b.uid - a.uid);
-            return results.map((r) => r.line).join('\n\n');
-          } finally {
-            lock.release();
           }
+
+          if (results.length === 0) {
+            const scope = resolved.isAllFolders ? 'ninguna carpeta' : resolved.paths[0];
+            return `ℹ️ No se encontraron correos que coincidan con "${q}" en ${scope}.`;
+          }
+
+          results.sort((a, b) => b.timestamp - a.timestamp || b.uid - a.uid);
+          return results.slice(0, limit).map((r) => r.line).join('\n\n');
         });
       } catch (err: any) {
         return `❌ Error al buscar en Gmail: ${err.message}`;
@@ -471,7 +643,8 @@ export const gmailTools: ToolDefinition[] = [
 
         if (!EMAIL_REGEX.test(targetEmail)) {
           const memory = getMemoryStore();
-          const matches = await memory.searchMemory(context.userId, targetEmail);
+          const ownerId = getSharedMemoryUserId(context.userId);
+          const matches = await memory.searchMemory(ownerId, targetEmail);
           let resolved: string | null = null;
           for (const entry of matches) {
             const m = entry.value.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
@@ -511,7 +684,7 @@ export const gmailTools: ToolDefinition[] = [
   {
     name: 'delete_gmail',
     description:
-      'Mueve a la papelera y luego elimina permanentemente exactamente la cantidad de correos solicitada por Luis Guillermo (con o sin filtro de búsqueda), PROTEGIENDO SIEMPRE los marcados como Importantes (\\Important) o con Estrella/Destacados (\\Flagged).',
+      'Mueve a la papelera y luego elimina permanentemente exactamente la cantidad de correos solicitada por Luis Guillermo (por defecto en INBOX; usa "folder" únicamente si pide borrar de Spam, Papelera u otra carpeta específica), PROTEGIENDO SIEMPRE los marcados como Importantes (\\Important) o con Estrella/Destacados (\\Flagged).',
     parameters: {
       type: 'object',
       properties: {
@@ -521,7 +694,12 @@ export const gmailTools: ToolDefinition[] = [
         },
         query: {
           type: 'string',
-          description: 'Filtro opcional de remitente, asunto o palabra clave. Si se omite, revisa los correos más recientes de INBOX.',
+          description: 'Filtro opcional de remitente, asunto o palabra clave. Si se omite, revisa los correos más recientes de la carpeta.',
+        },
+        folder: {
+          type: 'string',
+          description:
+            'Carpeta opcional donde borrar solo cuando se pida explícitamente: "INBOX" (por defecto), "spam", "papelera" o nombre de etiqueta. No admite "todas".',
         },
       },
       required: ['count'],
@@ -530,21 +708,31 @@ export const gmailTools: ToolDefinition[] = [
       try {
         const requestedCount = Math.min(Math.max(Number(args.count ?? args.limit) || 1, 1), 200);
         const q = String(args.query || '').trim();
+        const folderArg = typeof args.folder === 'string' ? args.folder.trim() : undefined;
 
         return await withImapClient(async (client) => {
-          const trashPath = await resolveTrashPath(client);
+          const resolved = await resolveTargetMailboxes(client, folderArg);
+          if (resolved.error) return resolved.error;
+          if (resolved.isAllFolders) {
+            return '⚠️ Por seguridad, delete_gmail requiere una carpeta concreta (ej: "INBOX" o "spam"), no "todas".';
+          }
 
-          const lock = await client.getMailboxLock('INBOX');
+          const targetPath = resolved.paths[0];
+          const trashPath = resolved.trashPath;
+          const isDirectTrashDelete = targetPath === trashPath;
+
+          const lock = await client.getMailboxLock(targetPath);
           let deletedCount = 0;
           let trashUids: number[] = [];
+          let permanentlyDeleted = 0;
           const protectedList: string[] = [];
           try {
             const criteria = q ? { or: [{ subject: q }, { from: q }, { body: q }] } : { all: true };
             const uids = (await client.search(criteria, { uid: true })) || [];
             if (uids.length === 0) {
               return q
-                ? `ℹ️ No se encontraron correos que coincidan con "${q}".`
-                : 'ℹ️ La bandeja de entrada está vacía.';
+                ? `ℹ️ No se encontraron correos que coincidan con "${q}" en ${targetPath}.`
+                : `ℹ️ La carpeta ${targetPath} está vacía.`;
             }
 
             // Revisar desde los más recientes hacia atrás hasta completar la cantidad exacta pedida
@@ -589,12 +777,18 @@ export const gmailTools: ToolDefinition[] = [
             }
 
             if (toDelete.length > 0) {
-              const moveRes = await client.messageMove(toDelete, trashPath, { uid: true });
-              deletedCount = toDelete.length;
-              if (moveRes && typeof moveRes === 'object' && 'uidMap' in moveRes && moveRes.uidMap instanceof Map) {
-                trashUids = Array.from(moveRes.uidMap.values()).filter(
-                  (u): u is number => Number.isInteger(u) && u > 0,
-                );
+              if (isDirectTrashDelete) {
+                await client.messageDelete(toDelete, { uid: true });
+                deletedCount = toDelete.length;
+                permanentlyDeleted = toDelete.length;
+              } else {
+                const moveRes = await client.messageMove(toDelete, trashPath, { uid: true });
+                deletedCount = toDelete.length;
+                if (moveRes && typeof moveRes === 'object' && 'uidMap' in moveRes && moveRes.uidMap instanceof Map) {
+                  trashUids = Array.from(moveRes.uidMap.values()).filter(
+                    (u): u is number => Number.isInteger(u) && u > 0,
+                  );
+                }
               }
             }
           } finally {
@@ -602,8 +796,7 @@ export const gmailTools: ToolDefinition[] = [
           }
 
           // Eliminar permanentemente los correos recién movidos a la papelera
-          let permanentlyDeleted = 0;
-          if (trashUids.length > 0) {
+          if (!isDirectTrashDelete && trashUids.length > 0) {
             const trashLock = await client.getMailboxLock(trashPath);
             try {
               await client.messageDelete(trashUids, { uid: true });
@@ -616,10 +809,10 @@ export const gmailTools: ToolDefinition[] = [
           const protectedSummary = `Protegidos y omitidos (importantes o con estrella): ${protectedList.length}${protectedList.length > 0 ? `\n  Ejemplos protegidos: ${protectedList.slice(0, 5).join(', ')}` : ''}`;
 
           if (deletedCount > 0 && permanentlyDeleted === 0) {
-            return `🗑️ Limpieza parcial${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera (${trashPath}): ${deletedCount} correo(s) | Eliminados permanentemente: 0 (no se obtuvieron UIDs válidos en papelera).\n- ${protectedSummary}`;
+            return `🗑️ Limpieza parcial en ${targetPath}${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera (${trashPath}): ${deletedCount} correo(s) | Eliminados permanentemente: 0 (no se obtuvieron UIDs válidos en papelera).\n- ${protectedSummary}`;
           }
 
-          return `🗑️ Limpieza permanente completada${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera: ${deletedCount} correo(s) | Eliminados permanentemente: ${permanentlyDeleted} correo(s).\n- ${protectedSummary}`;
+          return `🗑️ Limpieza permanente completada en ${targetPath}${q ? ` para "${q}"` : ''}:\n- Solicitados: ${requestedCount} | Movidos a papelera: ${isDirectTrashDelete ? 0 : deletedCount} correo(s) | Eliminados permanentemente: ${permanentlyDeleted} correo(s).\n- ${protectedSummary}`;
         });
       } catch (err: any) {
         return `❌ Error al borrar correos en Gmail: ${err.message}`;
@@ -627,3 +820,4 @@ export const gmailTools: ToolDefinition[] = [
     },
   },
 ];
+

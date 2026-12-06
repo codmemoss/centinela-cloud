@@ -1,4 +1,4 @@
-# Crea el servicio de Centinela en Render y carga los secretos desde .env
+﻿# Crea el servicio de Centinela en Render y carga los secretos desde .env
 #
 # Uso:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\render-setup.ps1 -RenderApiKey "rnd_xxx"
@@ -116,12 +116,12 @@ $margen = 750 - $horas
 Write-Host ("Presupuesto: {0} h de 750 h del plan free este mes ({1} días). Margen: {2} h." -f $horas, $dias, $margen)
 if ($margen -lt 12) { Write-Warning 'Margen muy ajustado: no crees otro servicio free ni dejes procesos duplicados.' }
 
-# --- 5. Variables de entorno desde .env (conservando las existentes en Render) ---
+# --- 5. Variables de entorno desde .env (conservando las existentes en Render, excluyendo GMAIL_* que es solo local) ---
 $allow = @(
   'TELEGRAM_BOT_TOKEN', 'ALLOWED_TELEGRAM_USER_ID', 'OPENROUTER_API_KEY', 'DEFAULT_MODEL',
   'GEMINI_API_KEY', 'GEMINI_MODEL', 'GROQ_API_KEY', 'GROQ_MODEL', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
   'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY', 'GITHUB_PERSONAL_ACCESS_TOKEN',
-  'SUPABASE_MCP_TOKEN', 'GMAIL_USER', 'GMAIL_APP_PASSWORD'
+  'SUPABASE_MCP_TOKEN'
 )
 $merged = @{}
 try {
@@ -151,6 +151,9 @@ if (Test-Path $EnvFile) {
 }
 $merged['NODE_ENV'] = 'production'
 $merged['DATABASE_PROVIDER'] = 'supabase'
+# Garantizar que credenciales personales de Gmail nunca queden almacenadas en Render
+$null = $merged.Remove('GMAIL_USER')
+$null = $merged.Remove('GMAIL_APP_PASSWORD')
 
 $vars = @()
 foreach ($k in ($merged.Keys | Sort-Object)) {

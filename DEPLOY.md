@@ -1,8 +1,9 @@
 # Despliegue en la nube (24/7 sin PC local)
 
-Objetivo: que `@Memorandubot` funcione con el PC apagado. El runtime es el mismo en todas
-las rutas: `node dist/index.js` dentro del contenedor, con Telegram en long polling (no
-necesita IP pública ni webhook) y persistencia real en Supabase.
+Objetivo: que `@Memorandubot` funcione 24/7 con el PC apagado. En la nube (`NODE_ENV=production`
+o `RENDER=true`) Centinela opera en modo **Webhook** (`/telegram-webhook` + auto-reparación al
+arrancar, cada 5 minutos y en `/health`) con persistencia real en Supabase y `mcp.cloud.json`
+sin herramientas locales (`n8n` localhost, `Gmail`, `filesystem` ni certificados locales).
 
 ## Variables que debe recibir la nube
 
@@ -11,9 +12,10 @@ Nunca se sube `.env`: en la plataforma se cargan como *secretos* / variables de 
 | Variable | Obligatoria | Nota |
 | :--- | :--- | :--- |
 | `TELEGRAM_BOT_TOKEN` | sí | Bot de BotFather |
-| `ALLOWED_TELEGRAM_USER_ID` | sí | Whitelist (fail-closed: sin ella no arranca) |
+| `ALLOWED_TELEGRAM_USER_ID` | sí | Whitelist (fail-closed: uno o varios IDs separados por coma) |
+| `RENDER_EXTERNAL_URL` | automática en Render | URL pública para registrar `/telegram-webhook` |
 | `OPENROUTER_API_KEY` | sí* | *o `GEMINI_API_KEY` |
-| `DEFAULT_MODEL` | no | Por defecto modelo gratuito de OpenRouter |
+| `DEFAULT_MODEL` | no | Por defecto `nvidia/nemotron-3.5-lightning:free` |
 | `SUPABASE_URL` | sí | Persistencia en la nube |
 | `SUPABASE_SERVICE_ROLE_KEY` | sí | Acceso exclusivo `service_role` (RLS activo) |
 | `GROQ_API_KEY` | no | STT (notas de voz) |
@@ -23,8 +25,13 @@ Nunca se sube `.env`: en la plataforma se cargan como *secretos* / variables de 
 | `NODE_ENV` | sí | **`production`** activa el modo nube (HTTP plano en el puerto del proxy) |
 | `PORT` | lo inyecta la plataforma | Render y HF asignan el puerto; el proceso lo respeta |
 
-`NODE_ENV=production` es lo que hace que el proceso sirva HTTP plano para el healthcheck
-(`/health`) y deje el TLS al proxy. En local sigue sirviendo HTTPS con `certs/server.pfx`.
+> **Separación nube vs local:** No configures `GMAIL_USER`, `GMAIL_APP_PASSWORD`,
+> `N8N_MCP_URL` (`127.0.0.1`) ni `N8N_MCP_TOKEN` en Render. Esas herramientas pertenecen al PC
+> local y en la nube se omiten automáticamente para evitar fallos o fugas.
+
+`NODE_ENV=production` activa el servidor HTTP plano (healthcheck en `/health` y receptor
+Telegram en `/telegram-webhook`), dejando el TLS al proxy de la plataforma. En local sigue
+sirviendo HTTPS si existen certificados en `certs/server.pfx`.
 
 ## Ruta A — Render (gratuita, recomendada)
 
@@ -38,8 +45,8 @@ healthcheck en `/health` y la lista completa de variables.
 
    | Secreto | De dónde sale |
    | :--- | :--- |
-   | `TELEGRAM_BOT_TOKEN` | `.env` local |
-   | `ALLOWED_TELEGRAM_USER_ID` | `.env` local (`8652239367`) |
+   | `TELEGRAM_BOT_TOKEN` | `.env` local (bot principal 24/7) |
+   | `ALLOWED_TELEGRAM_USER_ID` | IDs autorizados separados por coma (`.env` local) |
    | `OPENROUTER_API_KEY` | `.env` local |
    | `DEFAULT_MODEL` | `.env` local |
    | `GROQ_API_KEY` / `ELEVENLABS_API_KEY` | opcionales, `.env` local |
@@ -70,20 +77,20 @@ desde `.env` (incluido `SUPABASE_MCP_TOKEN`), fija `NODE_ENV=production` y lanza
 despliegue. Si el repositorio no está conectado a la GitHub App de Render, el script se
 detiene y te indica el enlace de autorización.
 
-### Latido obligatorio (Render free se duerme)
+### Latido recomendado (evita arranques en frío de Render free)
 
-Los servicios gratuitos se suspenden tras ~15 minutos sin tráfico HTTP entrante, y el bot
-solo genera tráfico saliente (long polling). El repo incluye
-`.github/workflows/keepalive.yml`, que llama a `/health` cada 5 minutos.
+Los servicios gratuitos de Render se suspenden tras ~15 minutos sin tráfico HTTP entrante
+(con ~30-50 s de arranque en frío al llegar un webhook). El repo incluye
+`.github/workflows/keepalive.yml` para consultar `/health`, pero GitHub Actions puede
+retrasar el cron varios minutos.
 
 1. En GitHub → *Settings → Secrets and variables → Actions*, crea el secreto
    `RENDER_URL` con la URL del servicio (por ejemplo `https://centinela-asistente.onrender.com`).
    Si no lo creas, el flujo usa esa misma URL por defecto.
 2. Ejecuta el flujo una vez a mano (*Actions → Latido de Render → Run workflow*).
-
-> GitHub puede retrasar el cron varios minutos en horas punta y desactiva los flujos
-> programados tras 60 días sin actividad en el repositorio. Si necesitas más garantía,
-> añade además un monitor gratuito tipo UptimeRobot cada 5 minutos apuntando a `/health`.
+3. Para garantía 24/7 real sin throttling del cron, añade además un monitor HTTP gratuito
+   externo (UptimeRobot o Cron-job.org) cada 5 minutos apuntando a `/health`. Cada ping a
+   `/health` también verifica que el webhook de Telegram siga registrado en Render.
 
 ## Ruta B — Hugging Face Spaces (requiere PRO desde 2026)
 
@@ -122,20 +129,26 @@ Límites del plan free y cómo los respeta esta configuración:
 | Ancho de banda saliente | Incluido por mes | Si se agota **sin tarjeta**, Render suspende en lugar de facturar |
 | Minutos de build | Incluidos por mes | Si se agotan sin tarjeta, Render deshabilita builds nuevos; el servicio sigue vivo |
 | Disco persistente | No disponible en free | No se usa: la fuente de verdad es Supabase |
-| Suspensión por inactividad | 15 min sin tráfico | Evitada por `.github/workflows/keepalive.yml` (cada 5 min) |
+| Suspensión por inactividad | 15 min sin tráfico | Mitigada por Webhook + monitor `/health` cada 5 min |
 
 **No crear un segundo servicio free**: dos servicios despiertos agotarían las 750 h y
 Render suspendería ambos.
 
 > **Riesgo a vigilar:** Render puede suspender un servicio free que genere un volumen
 > "inusualmente alto" de tráfico saliente, y en ese caso solo se restaura pasando a un plan
-> de pago. El bot hace *long polling* (unas 8.600 peticiones diarias a Telegram), un volumen
-> bajo, pero conviene revisar la página *Billing → Included usage* una vez al mes.
+> de pago. Con **Webhook**, Telegram solo envía tráfico cuando alguien escribe al bot (mucho
+> menor que polling), pero conviene revisar la página *Billing → Included usage* una vez al mes.
 
-## Apagar el daemon local (obligatorio al terminar)
+## Convivencia Local vs Nube (sin borrar el Webhook 24/7)
 
-Dos instancias haciendo long polling hacen que Telegram devuelva `409 Conflict`. Cuando el
-servicio en la nube esté en `RUNNING` y `/health` responda:
+Nunca ejecutes *long polling* local contra el mismo `TELEGRAM_BOT_TOKEN` de producción:
+Telegram elimina el webhook de Render en cuanto alguien llama a `getUpdates`, y al apagar el
+PC el bot deja de responder. Centinela incluye protección automática en arranque local: si
+detecta un webhook activo en Telegram, **se niega a sobrescribirlo** a menos que definas
+`TELEGRAM_LOCAL_BOT_TOKEN` (un segundo bot exclusivo de desarrollo) o
+`ALLOW_LOCAL_WEBHOOK_OVERRIDE=true`.
+
+Si necesitas detener un proceso local previo en Windows:
 
 ```powershell
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
@@ -145,15 +158,16 @@ Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
 
 ## Limitaciones del plan gratuito
 
-- **Render free**: se suspende a los ~15 min sin tráfico; el latido del workflow lo evita.
-  Además hay ~50 s de arranque en frío tras una suspensión.
+- **Render free**: se suspende a los ~15 min sin tráfico HTTP; el webhook despierta el
+  servicio (~50 s de arranque en frío) si ningún monitor lo mantiene caliente.
 - **Hugging Face free**: el Space se duerme por inactividad y en reinicios de plataforma.
 - **Disco efímero**: `data/*.json` y los `.txt` de exportación se pierden en cada reinicio.
-  La fuente de verdad es Supabase (`centinela_sessions`, `centinela_messages`,
-  `centinela_memory`, `centinela_audit_logs`), ya operativa con RLS.
+  En la nube la fuente de verdad es exclusivamente Supabase (`centinela_sessions`,
+  `centinela_messages`, `centinela_memory`, `centinela_audit_logs`), ya operativa con RLS.
 - **Token MCP de Supabase**: el OAuth de AntiGravity caduca cada 24 h y en la nube no hay
   tarea que lo renueve. Para que el MCP sobreviva hace falta un PAT `sbp_...` permanente.
-- El bot solo admite **una** instancia activa a la vez (long polling).
+- El webhook admite una única URL activa por token de bot; usa `TELEGRAM_LOCAL_BOT_TOKEN`
+  para pruebas en local mientras `@Memorandubot` permanece 24/7 en Render.
 
 ## Rollback
 

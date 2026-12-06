@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { config, isCloudEnvironment } from '../config/env.js';
 
 export interface SkillMeta {
   name: string;
@@ -9,6 +10,8 @@ export interface SkillMeta {
 }
 
 const SKILLS_DIR = path.resolve(process.cwd(), 'skills');
+const IDE_ONLY_SKILLS = new Set(['obsidian-memory-bank', 'permissioned-github', 'youtube-dev-researcher']);
+let cachedSkills: SkillMeta[] | null = null;
 
 /** Extrae name y description del frontmatter YAML de un SKILL.md sin dependencias externas. */
 function parseFrontmatter(raw: string, fallbackName: string): { name: string; description: string } {
@@ -27,10 +30,12 @@ function parseFrontmatter(raw: string, fallbackName: string): { name: string; de
   };
 }
 
-/** Lista todas las habilidades válidas en la carpeta `skills/` del proyecto. */
+/** Lista todas las habilidades válidas en la carpeta `skills/` del proyecto (con caché en memoria). */
 export function discoverSkills(): SkillMeta[] {
+  if (cachedSkills) return cachedSkills;
   if (!fs.existsSync(SKILLS_DIR)) {
-    return [];
+    cachedSkills = [];
+    return cachedSkills;
   }
 
   const entries = fs.readdirSync(SKILLS_DIR, { withFileTypes: true });
@@ -51,12 +56,26 @@ export function discoverSkills(): SkillMeta[] {
     }
   }
 
-  return skills;
+  cachedSkills = skills;
+  return cachedSkills;
+}
+
+function isSkillEnabledForRuntime(skill: SkillMeta): boolean {
+  const key = skill.name.toLowerCase();
+  if (IDE_ONLY_SKILLS.has(key)) return false;
+  if (key === 'gmail-asistente') {
+    return Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
+  }
+  if (key === 'n8n-asistente') {
+    if (isCloudEnvironment()) return false;
+    return Boolean(config.N8N_MCP_URL?.trim() && config.N8N_MCP_TOKEN?.trim());
+  }
+  return true;
 }
 
 /** Devuelve un resumen compacto de las skills activas para el prompt del sistema. */
 export function buildSkillsPromptSection(): string {
-  const skills = discoverSkills();
+  const skills = discoverSkills().filter(isSkillEnabledForRuntime);
   if (skills.length === 0) return '';
 
   const lines = skills.map((s) => `- ${s.name}: ${s.description}`);

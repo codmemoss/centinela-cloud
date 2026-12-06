@@ -58,12 +58,12 @@ if (-not $spaceReady) {
   if (-not $exists) { throw 'El Space no existe y no se pudo crear; se aborta antes de cargar secretos.' }
 }
 
-# --- 3. Cargar secretos desde .env ---
+# --- 3. Cargar secretos desde .env (GMAIL_* excluido a propósito: permanece solo en local) ---
 $allow = @(
   'TELEGRAM_BOT_TOKEN', 'ALLOWED_TELEGRAM_USER_ID', 'OPENROUTER_API_KEY', 'DEFAULT_MODEL',
   'GEMINI_API_KEY', 'GEMINI_MODEL', 'GROQ_API_KEY', 'GROQ_MODEL', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
   'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY', 'DATABASE_PROVIDER',
-  'GITHUB_PERSONAL_ACCESS_TOKEN', 'SUPABASE_MCP_TOKEN', 'GMAIL_USER', 'GMAIL_APP_PASSWORD'
+  'GITHUB_PERSONAL_ACCESS_TOKEN', 'SUPABASE_MCP_TOKEN'
 )
 $fixed = @{ NODE_ENV = 'production'; PORT = '7860' }
 
@@ -99,9 +99,27 @@ if (-not $SkipPush) {
   try {
     $dirty = git status --porcelain
     if ($dirty) { Write-Warning 'Hay cambios sin commitear: se empuja solo lo ya commiteado.' }
-    $remote = "https://user:$HfToken@huggingface.co/spaces/$Space"
-    git push --force $remote 'HEAD:main'
-    if ($LASTEXITCODE -ne 0) { throw 'git push al Space falló.' }
+    $askpass = Join-Path ([System.IO.Path]::GetTempPath()) ("hf-askpass-{0}.cmd" -f [guid]::NewGuid().ToString('N'))
+    @(
+      '@echo off'
+      'echo %HF_ASKPASS_TOKEN%'
+    ) | Set-Content -Path $askpass -Encoding Ascii
+    $prevAskpass = $env:GIT_ASKPASS
+    $prevPrompt = $env:GIT_TERMINAL_PROMPT
+    $prevToken = $env:HF_ASKPASS_TOKEN
+    try {
+      $env:GIT_ASKPASS = $askpass
+      $env:GIT_TERMINAL_PROMPT = '0'
+      $env:HF_ASKPASS_TOKEN = $HfToken
+      $remote = "https://user@huggingface.co/spaces/$Space"
+      git push --force $remote 'HEAD:main'
+      if ($LASTEXITCODE -ne 0) { throw 'git push al Space falló.' }
+    } finally {
+      $env:GIT_ASKPASS = $prevAskpass
+      $env:GIT_TERMINAL_PROMPT = $prevPrompt
+      $env:HF_ASKPASS_TOKEN = $prevToken
+      Remove-Item -Path $askpass -Force -ErrorAction SilentlyContinue
+    }
   } finally { Pop-Location }
 }
 

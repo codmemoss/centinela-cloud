@@ -1,6 +1,6 @@
 import { ToolDefinition } from './types.js';
 import { config } from '../config/env.js';
-import { getMemoryStore } from '../memory/memory.js';
+import { getMemoryStore, getSharedMemoryUserId } from '../memory/memory.js';
 
 /** Extrae un ID numérico de Telegram (ej: 8652239367 o -1001234567890) de un texto. */
 function extractTelegramId(text: string): string | null {
@@ -38,7 +38,8 @@ export const telegramTools: ToolDefinition[] = [
       // Si no es un ID numérico ni @canal, buscar el ID de Telegram del contacto en memoria
       if (!/^-?\d+$/.test(chatId) && !chatId.startsWith('@')) {
         const memory = getMemoryStore();
-        const matches = await memory.searchMemory(context.userId, chatId);
+        const ownerId = getSharedMemoryUserId(context.userId);
+        const matches = await memory.searchMemory(ownerId, chatId);
         let resolvedId: string | null = null;
         for (const entry of matches) {
           const id = extractTelegramId(entry.value);

@@ -7,14 +7,22 @@ yarn-error.log*
 
 # Variables de entorno y credenciales sensibles
 .env
-.env.local
+.env.*
+!.env.example
 serviceAccountKey.json
 *.pem
 *.key
+certs/*.pfx
+mcp.json
+cloud-deploy-test.txt
 
 # Archivos de audio y temporales
 temp/
 data/
+BANCO_DE_MEMORIA.txt
+HISTORIAL_CONVERSACIONES.txt
+scripts/state/
+scripts/logs/
 *.ogg
 *.mp3
 *.wav

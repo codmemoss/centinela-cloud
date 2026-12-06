@@ -1,11 +1,12 @@
 import { Bot, Context, InputFile } from 'grammy';
 import { GoogleGenAI } from '@google/genai';
-import { config } from '../config/env.js';
+import { config, isCloudEnvironment } from '../config/env.js';
 import { whitelistMiddleware } from './middlewares/whitelist.js';
 import { runAgenticLoop } from '../agent/loop.js';
 import { transcribeAudio } from '../voice/stt.js';
 import { synthesizeSpeech } from '../voice/tts.js';
 import { getMemoryStore } from '../memory/memory.js';
+import { mcpManager } from '../mcp/manager.js';
 import fs from 'fs';
 import path from 'path';
 import https from 'https';
@@ -20,6 +21,42 @@ function cleanFormatting(text: string): string {
     .replace(/^\s*\*\s+/gm, '- ')
     .replace(/\*/g, '')
     .trim();
+}
+
+/** Divide respuestas largas en fragmentos seguros bajo el límite de 4096 caracteres de Telegram. */
+export function splitMessageChunks(text: string, maxLen = 4000): string[] {
+  const cleaned = cleanFormatting(text);
+  if (!cleaned) return [];
+  if (cleaned.length <= maxLen) return [cleaned];
+
+  const chunks: string[] = [];
+  let remaining = cleaned;
+  while (remaining.length > maxLen) {
+    let splitIdx = remaining.lastIndexOf('\n', maxLen);
+    if (splitIdx < Math.floor(maxLen * 0.4)) {
+      splitIdx = remaining.lastIndexOf(' ', maxLen);
+    }
+    if (splitIdx <= 0) {
+      splitIdx = maxLen;
+    }
+    chunks.push(remaining.slice(0, splitIdx).trim());
+    remaining = remaining.slice(splitIdx).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+async function replyCleanInChunks(ctx: Context, text: string): Promise<string> {
+  const chunks = splitMessageChunks(text, 4000);
+  if (chunks.length === 0) {
+    const fallback = '⚠️ Recibí una respuesta vacía; intenta reformular tu mensaje.';
+    await ctx.reply(fallback);
+    return fallback;
+  }
+  for (const chunk of chunks) {
+    await ctx.reply(chunk);
+  }
+  return chunks.join('\n');
 }
 
 // Map de preferencia de modo de respuesta por usuario (texto o voz+texto)
@@ -212,12 +249,24 @@ async function analyzeVideoWithOpenRouter(videoPath: string): Promise<string> {
 
 // --- Handlers del bot ---
 
-export function createTelegramBot(): Bot<Context> {
-  if (!config.TELEGRAM_BOT_TOKEN) {
+export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN): Bot<Context> {
+  if (!botToken) {
     throw new Error('TELEGRAM_BOT_TOKEN es obligatorio para iniciar el bot.');
   }
 
-  const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
+  const bot = new Bot(botToken);
+
+  // 0. Límite global de errores (indispensable en modo webhook donde bot.catch no se invoca)
+  bot.use(async (ctx, next) => {
+    try {
+      await next();
+    } catch (err) {
+      console.error('❌ Error en handler de Telegram:', err);
+      if (ctx.chat?.id) {
+        await ctx.reply('⚠️ Tuve un error interno procesando tu mensaje; intenta de nuevo.').catch(() => {});
+      }
+    }
+  });
 
   // 1. Middleware de Lista Blanca (Seguridad primero)
   bot.use(whitelistMiddleware);
@@ -260,17 +309,22 @@ export function createTelegramBot(): Bot<Context> {
   bot.command('status', async (ctx) => {
     const userId = ctx.from?.id?.toString() || '0';
     const isVoice = userVoiceMode.get(userId) || false;
+    const inCloud = isCloudEnvironment();
+    const mcpTools = await mcpManager.listAllowedTools().catch(() => []);
+    const hasGmail = Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
 
     const statusMsg = `📊 Diagnóstico del Sistema Centinela\n\n` +
-      `- Estado: ${isBotPaused ? '⏸️ Pausado (Modo manual activado)' : '▶️ 100% Activo y listo para la candela'}\n` +
+      `- Estado: ${isBotPaused ? '⏸️ Pausado (Modo manual activado)' : '▶️ 100% Activo'}\n` +
+      `- Modo de operación: ${inCloud ? '☁️ Cloud Webhook 24/7' : '💻 Local Polling'}\n` +
       `- Plataforma: Node.js ${process.version} en ${process.platform}\n` +
       `- Modelo de lenguaje: ${config.DEFAULT_MODEL || config.GEMINI_MODEL}\n` +
       `- Transcripción de audio (STT): Groq Whisper (${config.GROQ_MODEL})\n` +
       `- Síntesis de voz (TTS): ${config.ELEVENLABS_API_KEY ? 'ElevenLabs activo' : 'Solo texto por ahora'}\n` +
-      `- Memoria híbrida: ${config.DATABASE_PROVIDER.toUpperCase()} + Bloc de notas local\n` +
-      `- Herramientas MCP: 60 herramientas disponibles (44 GitHub + 16 Filesystem)\n` +
+      `- Memoria: ${config.DATABASE_PROVIDER.toUpperCase()}${inCloud ? ' (solo nube)' : ' + respaldo local'}\n` +
+      `- Gmail: ${hasGmail ? 'Conectado (solo local)' : 'Desactivado en este entorno'}\n` +
+      `- Herramientas MCP activas: ${mcpTools.length}\n` +
       `- Modo de respuesta: ${isVoice ? '🎙️ Voz y texto prendido' : '💬 Solo texto'}\n` +
-      `- Seguridad: Lista blanca activa para Luis Guillermo (${config.ALLOWED_TELEGRAM_USER_ID.join(', ')})`;
+      `- Seguridad: Lista blanca activa (${config.ALLOWED_TELEGRAM_USER_ID.join(', ')})`;
 
     await ctx.reply(statusMsg);
   });
@@ -315,21 +369,23 @@ export function createTelegramBot(): Bot<Context> {
       return;
     }
 
-    await ctx.replyWithChatAction('typing');
+    try {
+      await ctx.replyWithChatAction('typing').catch(() => {});
 
-    const response = await runAgenticLoop(userId, userText);
-    const cleaned = cleanFormatting(response);
+      const response = await runAgenticLoop(userId, userText);
+      const cleaned = await replyCleanInChunks(ctx, response);
 
-    // Responder con texto limpio sin asteriscos
-    await ctx.reply(cleaned);
-
-    // Si el usuario tiene activo el modo voz y hay ElevenLabs configurado, sintetizar audio
-    if (userVoiceMode.get(userId) && config.ELEVENLABS_API_KEY) {
-      await ctx.replyWithChatAction('record_voice');
-      const voiceBuffer = await synthesizeSpeech(cleaned);
-      if (voiceBuffer) {
-        await ctx.replyWithVoice(new InputFile(voiceBuffer, 'centinela_respuesta.mp3'));
+      // Si el usuario tiene activo el modo voz y hay ElevenLabs configurado, sintetizar audio
+      if (userVoiceMode.get(userId) && config.ELEVENLABS_API_KEY) {
+        await ctx.replyWithChatAction('record_voice').catch(() => {});
+        const voiceBuffer = await synthesizeSpeech(cleaned);
+        if (voiceBuffer) {
+          await ctx.replyWithVoice(new InputFile(voiceBuffer, 'centinela_respuesta.mp3'));
+        }
       }
+    } catch (error: any) {
+      console.error('❌ Error al procesar mensaje de texto:', error);
+      await ctx.reply(`⚠️ Error al responder: ${error?.message || 'Error desconocido'}`).catch(() => {});
     }
   });
 
@@ -352,7 +408,7 @@ export function createTelegramBot(): Bot<Context> {
         return;
       }
 
-      const fileUrl = `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const fileUrl = `https://api.telegram.org/file/bot${botToken}/${file.file_path}`;
       const tempDir = path.join(os.tmpdir(), 'centinela_audio');
       if (!fs.existsSync(tempDir)) {
         fs.mkdirSync(tempDir, { recursive: true });
@@ -390,14 +446,13 @@ export function createTelegramBot(): Bot<Context> {
       await ctx.reply(`🎙️ Escuchado: "${transcription}"`);
 
       // Procesar en el bucle agéntico
-      await ctx.replyWithChatAction('typing');
+      await ctx.replyWithChatAction('typing').catch(() => {});
       const agentResponse = await runAgenticLoop(userId, transcription);
-      const cleaned = cleanFormatting(agentResponse);
-      await ctx.reply(cleaned);
+      const cleaned = await replyCleanInChunks(ctx, agentResponse);
 
       // Síntesis de voz de respuesta (siempre que se hable por audio o modo voz activo)
       if (config.ELEVENLABS_API_KEY) {
-        await ctx.replyWithChatAction('record_voice');
+        await ctx.replyWithChatAction('record_voice').catch(() => {});
         const voiceBuffer = await synthesizeSpeech(cleaned);
         if (voiceBuffer) {
           await ctx.replyWithVoice(new InputFile(voiceBuffer, 'centinela_respuesta.mp3'));
@@ -405,7 +460,7 @@ export function createTelegramBot(): Bot<Context> {
       }
     } catch (error: any) {
       console.error('❌ Error al procesar nota de voz:', error);
-      await ctx.reply(`⚠️ Error al procesar audio: ${error?.message || 'Error desconocido'}`);
+      await ctx.reply(`⚠️ Error al procesar audio: ${error?.message || 'Error desconocido'}`).catch(() => {});
     }
   });
 
@@ -419,7 +474,7 @@ export function createTelegramBot(): Bot<Context> {
     }
 
     try {
-      await ctx.replyWithChatAction('typing');
+      await ctx.replyWithChatAction('typing').catch(() => {});
 
       // Telegram envía fotos como array de tamaños; tomamos el de mayor resolución
       const photo = ctx.message.photo[ctx.message.photo.length - 1];
@@ -429,9 +484,9 @@ export function createTelegramBot(): Bot<Context> {
         return;
       }
 
-      const fileUrl = `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const fileUrl = `https://api.telegram.org/file/bot${botToken}/${file.file_path}`;
       const memory = getMemoryStore();
-      await memory.setMemory(userId, 'system:lastPhotoUrl', fileUrl);
+      await memory.setMemory(userId, 'system:lastPhotoPath', file.file_path);
 
       const caption = ctx.message.caption?.trim();
       if (caption) {
@@ -439,7 +494,7 @@ export function createTelegramBot(): Bot<Context> {
           userId,
           `[El usuario envió una foto por Telegram con esta instrucción]: ${caption}`,
         );
-        await ctx.reply(cleanFormatting(response));
+        await replyCleanInChunks(ctx, response);
         return;
       }
 
@@ -473,12 +528,11 @@ export function createTelegramBot(): Bot<Context> {
       if (analysis.startsWith('⚠️') || analysis.startsWith('❌')) {
         await ctx.reply(analysis);
       } else {
-        const cleaned = cleanFormatting(analysis);
-        await ctx.reply(`📸 Análisis de la imagen:${cleaned.length > 0 ? `\n${cleaned}` : ''}`);
+        await replyCleanInChunks(ctx, `📸 Análisis de la imagen:\n${analysis}`);
       }
     } catch (error: any) {
       console.error('❌ Error al procesar foto:', error);
-      await ctx.reply(`⚠️ Error al procesar la foto: ${error?.message || 'Error desconocido'}`);
+      await ctx.reply(`⚠️ Error al procesar la foto: ${error?.message || 'Error desconocido'}`).catch(() => {});
     }
   });
 
@@ -492,7 +546,7 @@ export function createTelegramBot(): Bot<Context> {
     }
 
     try {
-      await ctx.replyWithChatAction('typing');
+      await ctx.replyWithChatAction('typing').catch(() => {});
 
       const video = ctx.message.video;
       const file = await ctx.getFile();
@@ -501,7 +555,7 @@ export function createTelegramBot(): Bot<Context> {
         return;
       }
 
-      const fileUrl = `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const fileUrl = `https://api.telegram.org/file/bot${botToken}/${file.file_path}`;
       const tempDir = path.join(os.tmpdir(), 'centinela_videos');
       if (!fs.existsSync(tempDir)) {
         fs.mkdirSync(tempDir, { recursive: true });
@@ -526,18 +580,20 @@ export function createTelegramBot(): Bot<Context> {
       if (analysis.startsWith('⚠️') || analysis.startsWith('❌')) {
         await ctx.reply(analysis);
       } else {
-        const cleaned = cleanFormatting(analysis);
-        await ctx.reply(`📹 Análisis del video:${cleaned.length > 0 ? `\n${cleaned}` : ''}`);
+        await replyCleanInChunks(ctx, `📹 Análisis del video:\n${analysis}`);
       }
     } catch (error: any) {
       console.error('❌ Error al procesar video:', error);
-      await ctx.reply(`⚠️ Error al procesar el video: ${error?.message || 'Error desconocido'}`);
+      await ctx.reply(`⚠️ Error al procesar el video: ${error?.message || 'Error desconocido'}`).catch(() => {});
     }
   });
 
   // Manejo global de errores en grammY
-  bot.catch((err) => {
+  bot.catch(async (err) => {
     console.error('❌ Error no capturado en Telegram Bot:', err.error);
+    if (err.ctx?.chat?.id) {
+      await err.ctx.reply('⚠️ Tuve un error interno procesando tu mensaje; intenta de nuevo.').catch(() => {});
+    }
   });
 
   return bot;

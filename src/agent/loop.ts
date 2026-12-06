@@ -5,12 +5,11 @@ import {
   chatCompletion,
   groqChatCompletion,
   generateCompletion,
+  buildSystemPrompt,
   AnyMessage,
   ChatMessage,
   ToolSchema,
-  SYSTEM_PROMPT,
 } from '../services/ai.js';
-import { buildSkillsPromptSection } from '../skills/loader.js';
 import { mcpManager } from '../mcp/manager.js';
 import { memoryTools } from '../tools/memory_tools.js';
 import { skillTools } from '../tools/skill_tools.js';
@@ -19,7 +18,15 @@ import { imageTools } from '../tools/image_tools.js';
 import { gmailTools } from '../tools/gmail_tools.js';
 import type { ToolDefinition } from '../tools/types.js';
 
-const LOCAL_TOOLS: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools, ...gmailTools];
+function getActiveLocalTools(): ToolDefinition[] {
+  const base: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools];
+  if (config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim()) {
+    base.push(...gmailTools);
+  }
+  return base;
+}
+
+const LOCAL_TOOLS: ToolDefinition[] = getActiveLocalTools();
 const LOCAL_TOOL_MAP = new Map<string, ToolDefinition>(LOCAL_TOOLS.map((t) => [t.name, t]));
 const LOCAL_TOOL_SCHEMAS: ToolSchema[] = LOCAL_TOOLS.map((t) => ({
   type: 'function',
@@ -61,8 +68,8 @@ function toChatMessages(history: HistoryMessage[], userPrompt: string): ChatMess
 }
 
 /** Limpia y normaliza JSON Schema con lista blanca estricta para Gemini functionDeclarations. */
-function sanitizeSchemaForGemini(schema: Record<string, unknown> | undefined): Record<string, unknown> {
-  if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
+export function sanitizeSchemaForGemini(schema: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!schema || typeof schema !== 'object') return { type: 'object' };
 
   const union = (schema.anyOf ?? schema.oneOf) as Array<Record<string, unknown>> | undefined;
   if (Array.isArray(union) && union.length > 0) {
@@ -94,9 +101,13 @@ function sanitizeSchemaForGemini(schema: Record<string, unknown> | undefined): R
         props[pk] = sanitizeSchemaForGemini(pv as Record<string, unknown>);
       }
     }
-    clean.properties = props;
-    if (Array.isArray(clean.required)) {
-      clean.required = (clean.required as string[]).filter((r) => r in props);
+    if (Object.keys(props).length > 0) {
+      clean.properties = props;
+      if (Array.isArray(clean.required)) {
+        clean.required = (clean.required as string[]).filter((r) => r in props);
+      }
+    } else {
+      delete clean.required;
     }
   }
 
@@ -107,6 +118,17 @@ function sanitizeSchemaForGemini(schema: Record<string, unknown> | undefined): R
   if (!clean.type) clean.type = clean.properties ? 'object' : 'string';
   if (clean.type === 'array' && !clean.items) clean.items = { type: 'string' };
   return clean;
+}
+
+const GEMINI_TIMEOUT_MS = 30_000;
+
+function withGeminiTimeout<T>(promise: Promise<T>, ms = GEMINI_TIMEOUT_MS): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) =>
+      setTimeout(() => reject(new Error(`Timeout de ${ms} ms en Gemini`)), ms).unref(),
+    ),
+  ]);
 }
 
 async function replyWithGemini(
@@ -140,15 +162,17 @@ async function replyWithGemini(
     try {
       const contents = [...baseContents];
       for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
-        const response = await getGeminiClient().models.generateContent({
-          model,
-          contents,
-          config: {
-            systemInstruction: `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`,
-            temperature: 0.7,
-            ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
-          },
-        });
+        const response = await withGeminiTimeout(
+          getGeminiClient().models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction: buildSystemPrompt(),
+              temperature: 0.7,
+              ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
+            },
+          }),
+        );
 
         const calls = response.functionCalls;
         if (!calls || calls.length === 0) {
@@ -184,6 +208,19 @@ async function replyWithGemini(
         }
         contents.push({ role: 'user', parts: responseParts });
       }
+
+      // Si agotó rondas de tools sin respuesta final, pedir resumen directo sin tools
+      const synth = await withGeminiTimeout(
+        getGeminiClient().models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: buildSystemPrompt(),
+            temperature: 0.7,
+          },
+        }),
+      );
+      if (synth.text?.trim()) return synth.text.trim();
     } catch (err) {
       lastErr = err;
       console.warn(`[Gemini] Fallo con ${model}:`, err instanceof Error ? err.message.slice(0, 150) : err);
@@ -224,12 +261,17 @@ async function replyWithTools(
         return content;
       }
 
-      // Si el modelo con 60 herramientas devolvió contenido vacío, reintentamos en modo conversacional directo
+      // Si el modelo con herramientas devolvió contenido vacío, reintentamos en modo conversacional directo con el mismo proveedor
       console.log('[Bucle] Respuesta vacía con herramientas; reintentando en modo conversacional directo...');
-      const direct = await generateCompletion(toChatMessages(history, userPrompt));
-      if (direct.content?.trim()) {
-        return direct.content.trim();
-      }
+      try {
+        const directContent =
+          provider === 'groq'
+            ? (await groqChatCompletion(toChatMessages(history, userPrompt))).message.content?.trim()
+            : (await generateCompletion(toChatMessages(history, userPrompt))).content?.trim();
+        if (directContent) {
+          return directContent;
+        }
+      } catch (_) {}
 
       return '¡Épale, Luis Guillermo! Tuve un pestañeo con la conexión hace un segundo, mi pana. Vuelve a tirarme la pregunta o dime qué necesitas y le damos plomo.';
     }
@@ -251,13 +293,15 @@ async function replyWithTools(
     }
   }
 
-  // Si se completaron las rondas máximas de herramientas, generamos una respuesta que sintetice el resultado
+  // Si se completaron las rondas máximas de herramientas, generamos una respuesta que sintetice el resultado con el mismo proveedor
   try {
-    const finalSummary = await generateCompletion(
-      messages.filter((m) => m.role === 'user' || m.role === 'assistant') as ChatMessage[],
-    );
-    if (finalSummary.content) {
-      return finalSummary.content;
+    const cleanMsgs = messages.filter((m) => m.role === 'user' || m.role === 'assistant') as ChatMessage[];
+    const finalText =
+      provider === 'groq'
+        ? (await groqChatCompletion(cleanMsgs)).message.content?.trim()
+        : (await generateCompletion(cleanMsgs)).content?.trim();
+    if (finalText) {
+      return finalText;
     }
   } catch (_) {}
 
@@ -275,7 +319,7 @@ export async function runAgenticLoop(userId: string, userPrompt: string): Promis
     const history = await memory.getHistory(userId, 10);
 
     let tools: ToolSchema[] = [];
-    if (config.OPENROUTER_API_KEY || config.GROQ_API_KEY) {
+    if (config.OPENROUTER_API_KEY || config.GROQ_API_KEY || config.GEMINI_API_KEY) {
       const mcpTools = await mcpManager.getOpenRouterTools().catch((error: unknown) => {
         console.error('[MCP] No se pudieron cargar herramientas:', error);
         return [];

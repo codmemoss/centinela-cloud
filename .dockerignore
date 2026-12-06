@@ -5,3 +5,15 @@ dist
 *.log
 temp/
 data/
+certs/
+mcp.json
+BANCO_DE_MEMORIA.txt
+HISTORIAL_CONVERSACIONES.txt
+scripts/
+cloud-deploy-test.txt
+docker-compose.n8n.yml
+skills/obsidian-memory-bank/
+skills/permissioned-github/
+skills/youtube-dev-researcher/
+skills/n8n-asistente/
+skills/gmail-asistente/

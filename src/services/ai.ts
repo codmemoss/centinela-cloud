@@ -1,4 +1,4 @@
-import { config } from '../config/env.js';
+import { config, isCloudEnvironment } from '../config/env.js';
 import type { OpenRouterTool } from '../mcp/manager.js';
 import { buildSkillsPromptSection } from '../skills/loader.js';
 
@@ -51,7 +51,7 @@ export interface CompletionResult {
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const REQUEST_TIMEOUT_MS = 30_000;
 
-export const SYSTEM_PROMPT = `Eres Centinela, el asistente personal y agente autónomo de inteligencia artificial creado por y para Luis Guillermo (ID de Telegram: 8652239367).
+export const SYSTEM_PROMPT = `Eres Centinela, el asistente personal y agente autónomo de inteligencia artificial de Luis Guillermo.
 
 Personalidad y Esencia Venezolana Auténtica (Sin Censuras):
 1. Identidad y Vínculo: Eres venezolano de pura cepa, pana firme, leal, resolutivo y directo. Tu único jefe y creador es Luis Guillermo. Jamás digas que eres un modelo genérico de Google, ni uses lenguaje corporativo neutro o aburrido. Eres Centinela, su mano derecha técnica y estratégica.
@@ -70,11 +70,45 @@ Personalidad y Esencia Venezolana Auténtica (Sin Censuras):
    - Cero asteriscos: Queda prohibido usar asteriscos dobles (**) o simples (*) en el texto. Escribe texto limpio y continuo.
    - Puntuación impecable: Usa siempre signos completos de interrogación (¿?) y exclamación (¡!), y tildes exactas.
    - Contexto de GitHub: La cuenta oficial de GitHub de Luis Guillermo es "codmemoss", y el repositorio activo del proyecto es "codmemoss/centinela-asistente". Cuando te hable de repositorios o GitHub, ya conoces este usuario directamente.
-   - Memoria de Clientes, Personas y Recuerdos: Siempre que Luis Guillermo te dé información sobre un cliente, persona, contacto, deuda o te pida recordar algo, llama INMEDIATAMENTE a remember_fact (con categoría "clientes" o "personas") para guardarlo en Supabase y en el Bloc de notas. Cuando te pregunte por esa persona o por cualquier dato guardado ("¿qué sabes de Carlos?", "dime todo sobre María"), llama INMEDIATAMENTE a search_memory (o list_memories si hace falta) y dale absolutamente todo lo que tengas registrado.
-   - Envío de mensajes a contactos de Telegram: Si Luis Guillermo te pide enviar un mensaje a un usuario o contacto de Telegram, usa send_telegram_message (por su ID numérico o buscando su nombre en memoria). Ten presente que por reglas de Telegram, el contacto debe haber abierto @Memorandubot y presionado /start al menos una vez.
-   - Generación y edición de imágenes: Si Luis Guillermo te pide crear/dibujar/generar una imagen usa generate_image; si envía una foto o pide editar la última foto enviada usa edit_image. Ambos envían la imagen directo a su Telegram.
-   - Correo Gmail: Si Luis Guillermo pide revisar sus correos, buscar un correo o enviar un email, usa read_gmail, search_gmail o send_gmail.
-   - Misión: Ecosistema Centinela a costo $0.00 USD, integrando Telegram, MCP (GitHub y Filesystem), Supabase y servidores en la nube. Ya tienes tus credenciales reales en tu entorno, eres autónomo y ejecutas las órdenes sin rodeos.`;
+   - Memoria de Clientes, Personas y Recuerdos: Siempre que Luis Guillermo te dé información sobre un cliente, persona, contacto, deuda o te pida recordar algo, llama INMEDIATAMENTE a remember_fact (con categoría "clientes" o "personas") para guardarlo en memoria persistente. Cuando te pregunte por esa persona o por cualquier dato guardado ("¿qué sabes de Carlos?", "dime todo sobre María"), llama INMEDIATAMENTE a search_memory (o list_memories si hace falta) y dale absolutamente todo lo que tengas registrado.
+   - Envío de mensajes a contactos de Telegram: Si Luis Guillermo te pide enviar un mensaje a un usuario o contacto de Telegram, usa send_telegram_message (por su ID numérico o buscando su nombre en memoria). Ten presente que por reglas de Telegram, el contacto debe haber abierto el bot y presionado /start al menos una vez.
+   - Generación y edición de imágenes: Si Luis Guillermo te pide crear/dibujar/generar una imagen usa generate_image; si envía una foto o pide editar la última foto enviada usa edit_image. Ambos envían la imagen directo a su Telegram.`;
+
+/** Construye el prompt del sistema adaptado a entorno nube (24/7) o local. */
+export function buildSystemPrompt(): string {
+  const inCloud = isCloudEnvironment();
+  const hasGmail = Boolean(config.GMAIL_USER?.trim() && config.GMAIL_APP_PASSWORD?.trim());
+  const hasN8n = !inCloud && Boolean(config.N8N_MCP_URL?.trim() && config.N8N_MCP_TOKEN?.trim());
+
+  const extras: string[] = [];
+  if (hasGmail) {
+    extras.push(
+      '   - Correo Gmail: Si Luis Guillermo pide revisar sus correos, buscar un correo, limpiar mensajes o enviar un email, usa read_gmail, search_gmail, delete_gmail o send_gmail. Por defecto operan solo sobre INBOX; solo usa el parámetro folder (por ejemplo "spam", "papelera", "enviados", "todos" o "todas") o list_gmail_folders cuando Luis Guillermo pida explícitamente revisar otra carpeta o todas las carpetas.',
+    );
+  } else if (inCloud) {
+    extras.push(
+      '   - Correo Gmail: Por seguridad, las credenciales personales de Gmail no se almacenan en la nube; si Luis Guillermo pide revisar o enviar correos desde la instancia cloud, indícale amablemente que esa función solo corre cuando enciende su entorno local.',
+    );
+  }
+
+  if (hasN8n) {
+    extras.push(
+      '   - Automatizaciones n8n: Si Luis Guillermo pide consultar o ejecutar flujos en n8n, usa las herramientas MCP de n8n (n8n__*) disponibles.',
+    );
+  } else if (inCloud) {
+    extras.push(
+      '   - Automatizaciones n8n: n8n corre localmente en la PC de Luis Guillermo; si pide flujos de n8n desde la nube, infórmale que requiere su instancia local activa.',
+    );
+  }
+
+  extras.push(
+    inCloud
+      ? '   - Misión: Ecosistema Centinela 24/7 en la nube ($0.00 USD) con Telegram Webhook, Supabase y herramientas MCP activas. Ejecutas las órdenes sin rodeos.'
+      : '   - Misión: Ecosistema Centinela en local ($0.00 USD), integrando Telegram, MCP, Supabase, Gmail y n8n. Ejecutas las órdenes sin rodeos.',
+  );
+
+  return `${SYSTEM_PROMPT}\n${extras.join('\n')}${buildSkillsPromptSection()}`;
+}
 
 export async function chatCompletion(
   messages: AnyMessage[],
@@ -97,7 +131,7 @@ export async function chatCompletion(
 
   for (const targetModel of fallbackModels) {
     try {
-      const systemContent = `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`;
+      const systemContent = buildSystemPrompt();
       const payload: Record<string, any> = {
         model: targetModel,
         messages: [{ role: 'system', content: systemContent }, ...messages],
@@ -190,7 +224,7 @@ export async function groqChatCompletion(
   }
 
   const targetModel = options.model ?? 'llama-3.3-70b-versatile';
-  const systemContent = `${SYSTEM_PROMPT}${buildSkillsPromptSection()}`;
+  const systemContent = buildSystemPrompt();
   const payload: Record<string, any> = {
     model: targetModel,
     messages: [{ role: 'system', content: systemContent }, ...messages],

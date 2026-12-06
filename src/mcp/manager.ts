@@ -26,8 +26,9 @@ interface ConnectedServer {
   tools: McpToolInfo[];
 }
 
-const CONNECT_TIMEOUT_MS = 20_000;
+const CONNECT_TIMEOUT_MS = 10_000;
 const CALL_TIMEOUT_MS = 60_000;
+const RETRY_COOLDOWN_MS = 30_000;
 const MAX_TOOL_NAME = 64;
 
 function sanitizeToolName(server: string, tool: string): string {
@@ -45,11 +46,15 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 
 class McpManager {
   private servers = new Map<string, ConnectedServer>();
+  private configuredServers: Array<[string, McpServerConfig]> = [];
+  private permanentlyFailed = new Set<string>();
+  private lastRetryAt = new Map<string, number>();
   private tools: McpToolInfo[] = [];
   private allow: string[] = ['*'];
   private deny: string[] = [];
   private serverPolicies = new Map<string, { allow?: string[]; deny?: string[] }>();
   private initPromise: Promise<void> | null = null;
+  private retryPromise: Promise<void> | null = null;
 
   private patternMatches(pattern: string, toolName: string): boolean {
     const regex = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
@@ -87,6 +92,7 @@ class McpManager {
     this.deny = config.policy?.deny ?? [];
 
     const entries = Object.entries(config.servers);
+    this.configuredServers = entries;
     if (entries.length === 0) {
       console.log('[MCP] Sin servidores configurados.');
       return;
@@ -96,21 +102,49 @@ class McpManager {
       if (serverConfig.policy) this.serverPolicies.set(name, serverConfig.policy);
     }
 
-    await Promise.all(
-      entries.map(async ([name, serverConfig]) => {
-        try {
-          const connected = await this.connectServer(name, serverConfig);
-          this.servers.set(name, connected);
-          this.tools.push(...connected.tools);
-          console.log(`[MCP] ${name}: ${connected.tools.length} herramienta(s) disponibles.`);
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          console.error(`[MCP] Fallo al conectar "${name}": ${detail}`);
-        }
-      }),
-    );
+    await Promise.all(entries.map(([name, serverConfig]) => this.tryConnectEntry(name, serverConfig)));
 
     console.log(`[MCP] Total herramientas: ${this.tools.length}`);
+  }
+
+  private isAuthFailure(detail: string): boolean {
+    return /invalid access token|unauthorized|forbidden|\b401\b|\b403\b/i.test(detail);
+  }
+
+  private async tryConnectEntry(name: string, serverConfig: McpServerConfig): Promise<void> {
+    this.lastRetryAt.set(name, Date.now());
+    try {
+      const connected = await this.connectServer(name, serverConfig);
+      this.servers.set(name, connected);
+      this.tools = this.tools.filter((t) => t.server !== name).concat(connected.tools);
+      this.permanentlyFailed.delete(name);
+      console.log(`[MCP] ${name}: ${connected.tools.length} herramienta(s) disponibles.`);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (this.isAuthFailure(detail)) {
+        this.permanentlyFailed.add(name);
+      }
+      console.error(`[MCP] Fallo al conectar "${name}": ${detail}`);
+    }
+  }
+
+  /** Reintenta servidores con fallo transitorio (ej. n8n local encendido después de Centinela). */
+  private async retryMissingServers(): Promise<void> {
+    if (this.retryPromise) return this.retryPromise;
+    const now = Date.now();
+    const pending = this.configuredServers.filter(([name]) => {
+      if (this.servers.has(name) || this.permanentlyFailed.has(name)) return false;
+      const last = this.lastRetryAt.get(name) ?? 0;
+      return now - last >= RETRY_COOLDOWN_MS;
+    });
+    if (pending.length === 0) return;
+
+    this.retryPromise = Promise.all(pending.map(([name, cfg]) => this.tryConnectEntry(name, cfg)))
+      .then(() => undefined)
+      .finally(() => {
+        this.retryPromise = null;
+      });
+    return this.retryPromise;
   }
 
   private async connectServer(name: string, config: McpServerConfig): Promise<ConnectedServer> {
@@ -147,6 +181,7 @@ class McpManager {
 
   async listTools(): Promise<McpToolInfo[]> {
     await this.init();
+    await this.retryMissingServers();
     return this.tools;
   }
 
@@ -195,6 +230,11 @@ class McpManager {
       return result.isError ? `ERROR: ${output}` : output;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
+      if (this.isAuthFailure(detail)) {
+        this.permanentlyFailed.add(tool.server);
+        this.servers.delete(tool.server);
+        this.tools = this.tools.filter((t) => t.server !== tool.server);
+      }
       console.error(`[MCP] Fallo en ${qualifiedName}:`, detail);
       return `ERROR al ejecutar "${tool.name}": ${detail}`;
     }
@@ -211,9 +251,13 @@ class McpManager {
       await server.client.close().catch(() => undefined);
     }
     this.servers.clear();
+    this.configuredServers = [];
+    this.permanentlyFailed.clear();
+    this.lastRetryAt.clear();
     this.tools = [];
     this.serverPolicies.clear();
     this.initPromise = null;
+    this.retryPromise = null;
   }
 }
 

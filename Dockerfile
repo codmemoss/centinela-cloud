@@ -23,18 +23,17 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=7860
 
-# Instalar solo dependencias de producción y el servidor MCP Filesystem global
+# Instalar solo dependencias de producción
 COPY package*.json ./
-RUN npm ci --only=production && npm install -g @modelcontextprotocol/server-filesystem
+RUN npm ci --only=production
 
-# Copiar compilado desde builder, certificados TLS, configuración MCP y skills
+# Copiar compilado desde builder, configuración MCP cloud-safe y skills
 COPY --from=builder /app/dist ./dist
-COPY certs/ ./certs/
-COPY mcp.json ./mcp.json
+COPY mcp.cloud.json ./mcp.json
 COPY skills/ ./skills/
 
 # Crear directorio de persistencia y asignar propiedad al usuario no privilegiado node
-RUN mkdir -p /app/data && chown -R node:node /app /app/certs
+RUN mkdir -p /app/data && chown -R node:node /app
 
 USER node
 

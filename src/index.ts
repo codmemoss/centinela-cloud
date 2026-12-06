@@ -4,11 +4,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { webhookCallback } from 'grammy';
-import { config, isConfigValid, missingRequired } from './config/env.js';
+import { config, isCloudEnvironment, isConfigValid, missingRequired } from './config/env.js';
 import { createTelegramBot } from './telegram/bot.js';
 import { getMemoryStore } from './memory/memory.js';
 import { runAgenticLoop } from './agent/loop.js';
 import { checkNewUnreadEmailsAndNotify } from './tools/gmail_tools.js';
+import { mcpManager } from './mcp/manager.js';
 
 // utils
 function cleanFormatting(text: string): string {
@@ -20,13 +21,49 @@ function cleanFormatting(text: string): string {
     .trim();
 }
 
+function isValidSharedSecret(provided: string | string[] | undefined, expected: string): boolean {
+  const token = Array.isArray(provided) ? provided[0] : provided;
+  if (!token) return false;
+  const a = Buffer.from(token, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function readJsonBody(req: http.IncomingMessage, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        req.destroy();
+        reject(Object.assign(new Error('Payload demasiado grande'), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        resolve(raw ? (JSON.parse(raw) as Record<string, unknown>) : {});
+      } catch {
+        reject(Object.assign(new Error('JSON inválido'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
 // --- Tarea autónoma en segundo plano ---
 /**
  * Ejecuta tareas periódicas de autonomía mientras el bot está activo.
  * Se ejecuta cada intervalo configurable y solo interactúa con el usuario
  * autorizado (whitelist).
  */
-async function runAutonomousRoutine(memory: ReturnType<typeof getMemoryStore>) {
+async function runAutonomousRoutine(
+  memory: ReturnType<typeof getMemoryStore>,
+  ensureWebhook?: () => Promise<void>,
+) {
   const AUTHORIZED_IDS = config.ALLOWED_TELEGRAM_USER_ID;
 
   // 1. Al iniciar: saludo proactivo (solo primera vez al arrancar)
@@ -86,6 +123,13 @@ async function runAutonomousRoutine(memory: ReturnType<typeof getMemoryStore>) {
 
     // Revisar si hay correos nuevos en Gmail y avisar por urgencia en Telegram
     await checkNewUnreadEmailsAndNotify(memory);
+
+    // Auto-reparar webhook en modo nube por si alguna instancia externa lo borró
+    if (ensureWebhook) {
+      await ensureWebhook().catch((err) => {
+        console.warn('⚠️ [Webhook Self-Heal] No se pudo verificar/reparar el webhook:', err);
+      });
+    }
   }, healthCheckInterval);
 
   // 3. Resumen de memoria cada 30 minutos
@@ -139,19 +183,23 @@ export async function bootstrap() {
     process.exit(1);
   }
 
-  console.log(`\n🚀 Iniciando Centinela en Telegram...`);
+  const isCloudProd = isCloudEnvironment();
+  const localDedicatedToken = config.TELEGRAM_LOCAL_BOT_TOKEN?.trim();
+  const activeBotToken = isCloudProd ? config.TELEGRAM_BOT_TOKEN : (localDedicatedToken || config.TELEGRAM_BOT_TOKEN);
+
+  console.log(`\n🚀 Iniciando Centinela en Telegram (${isCloudProd ? 'Cloud Webhook 24/7' : 'Local'})...`);
   console.log(`🔒 IDs Autorizados en Whitelist: ${config.ALLOWED_TELEGRAM_USER_ID.join(', ')}`);
 
   console.log(`🧠 Inferencia LLM: ${config.DEFAULT_MODEL || config.GEMINI_MODEL}`);
   console.log(`🎙️  STT Transcriptor: Groq Whisper (${config.GROQ_MODEL})`);
   console.log(`🔊 TTS Sintetizador: ${config.ELEVENLABS_API_KEY ? 'ElevenLabs Habilitado' : 'Desactivado (Solo Texto)'}`);
 
-  const bot = createTelegramBot();
+  const bot = createTelegramBot(activeBotToken);
 
   // --- Servidor de diagnóstico (HTTPS en local, HTTP plano detrás del proxy de nube) ---
   const healthPort = Number(process.env.PORT || config.PORT || 7860);
 
-  // Carga de opciones TLS desde el almacén de certificados (opcional en producción cloud)
+  // Carga de opciones TLS desde el almacén de certificados (solo en local)
   const getTlsOptions = (): https.ServerOptions | null => {
     const pfxPath = path.resolve(process.cwd(), 'certs', 'server.pfx');
     if (fs.existsSync(pfxPath)) {
@@ -170,22 +218,32 @@ export async function bootstrap() {
     return null;
   };
 
-  const tlsOptions = getTlsOptions();
-
-  // Detección de nube: NODE_ENV=production (Dockerfile) o marcadores del proveedor.
-  const isCloudProd =
-    config.NODE_ENV === 'production' ||
-    !!process.env.SPACE_ID ||
-    !!process.env.RENDER ||
-    !!process.env.FLY_APP_NAME ||
-    !!process.env.KOYEB_APP_NAME ||
-    process.env.CENTINELA_TLS === '0';
+  const tlsOptions = isCloudProd ? null : getTlsOptions();
 
   const webhookSecret = crypto
     .createHmac('sha256', config.TELEGRAM_BOT_TOKEN)
     .update('centinela-webhook')
     .digest('hex')
     .slice(0, 32);
+
+  const cloudBaseUrl = (config.RENDER_EXTERNAL_URL || 'https://centinela-asistente.onrender.com').replace(/\/$/, '');
+  const cloudWebhookUrl = `${cloudBaseUrl}/telegram-webhook`;
+  let lastWebhookCheckMs = 0;
+
+  const ensureCloudWebhook = async (force = false): Promise<void> => {
+    if (!isCloudProd) return;
+    const now = Date.now();
+    if (!force && now - lastWebhookCheckMs < 5 * 60 * 1000) return;
+    lastWebhookCheckMs = now;
+    const info = await bot.api.getWebhookInfo();
+    if (info.url !== cloudWebhookUrl) {
+      await bot.api.setWebhook(cloudWebhookUrl, {
+        secret_token: webhookSecret,
+        drop_pending_updates: false,
+      });
+      console.log(`🔧 [Webhook Self-Heal] Webhook restaurado en ${cloudWebhookUrl}`);
+    }
+  };
 
   const webhookHandler = isCloudProd
     ? webhookCallback(bot, 'http', {
@@ -195,9 +253,11 @@ export async function bootstrap() {
       })
     : null;
 
-  // Handler unificado de peticiones de diagnóstico, salud y Webhook de Telegram
+  // Handler unificado de peticiones de diagnóstico, salud, eventos n8n y Webhook de Telegram
   const healthHandler = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (webhookHandler && req.method === 'POST' && req.url === '/telegram-webhook') {
+    const reqPath = (req.url || '/').split('?')[0];
+
+    if (webhookHandler && req.method === 'POST' && reqPath === '/telegram-webhook') {
       webhookHandler(req, res).catch((err) => {
         console.error('❌ Error procesando webhook de Telegram:', err);
         if (!res.headersSent) {
@@ -208,7 +268,77 @@ export async function bootstrap() {
       return;
     }
 
-    if (req.url === '/' || req.url === '/health') {
+    if (req.method === 'POST' && reqPath === '/n8n-event') {
+      const secret = config.N8N_WEBHOOK_SECRET?.trim();
+      if (!secret) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'N8N_WEBHOOK_SECRET no configurado' }));
+        return;
+      }
+      if (!isValidSharedSecret(req.headers['x-centinela-secret'], secret)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'No autorizado' }));
+        return;
+      }
+
+      readJsonBody(req)
+        .then(async (payload) => {
+          const requestedId = typeof payload.chatId === 'string' ? payload.chatId.trim() : '';
+          const targetId =
+            requestedId && config.ALLOWED_TELEGRAM_USER_ID.includes(requestedId)
+              ? requestedId
+              : config.ALLOWED_TELEGRAM_USER_ID[0];
+
+          if (!targetId) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Sin destinatario autorizado' }));
+            return;
+          }
+
+          const mode = payload.mode === 'agent' ? 'agent' : 'notify';
+          const title = typeof payload.title === 'string' ? cleanFormatting(payload.title) : '';
+          const rawMessage =
+            typeof payload.message === 'string'
+              ? payload.message
+              : typeof payload.prompt === 'string'
+                ? payload.prompt
+                : '';
+          const bodyText = cleanFormatting(rawMessage);
+
+          if (!bodyText) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Falta el campo message o prompt' }));
+            return;
+          }
+
+          let finalMessage = title ? `${title}\n\n${bodyText}` : bodyText;
+          if (mode === 'agent') {
+            const promptForAgent = `[Evento automático desde n8n] ${finalMessage}`;
+            finalMessage = cleanFormatting(await runAgenticLoop(targetId, promptForAgent));
+          }
+
+          await bot.api.sendMessage(targetId, finalMessage.slice(0, 4000));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, mode, targetId }));
+        })
+        .catch((err: unknown) => {
+          const status =
+            err && typeof err === 'object' && 'statusCode' in err && typeof (err as any).statusCode === 'number'
+              ? (err as any).statusCode
+              : 500;
+          const message = err instanceof Error ? err.message : 'Error procesando evento de n8n';
+          if (!res.headersSent) {
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: message }));
+          }
+        });
+      return;
+    }
+
+    if (reqPath === '/' || reqPath === '/health') {
+      if (isCloudProd) {
+        ensureCloudWebhook(false).catch(() => {});
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'ok',
@@ -234,8 +364,8 @@ export async function bootstrap() {
     : https.createServer(tlsOptions!, healthHandler);
 
   const secondaryPort = healthPort === 7860 ? 7861 : (healthPort + 1);
-  const secondaryServer: http.Server | https.Server | null = isCloudProd
-    ? (tlsOptions ? https.createServer(tlsOptions, healthHandler) : null)
+  const secondaryServer: http.Server | null = isCloudProd
+    ? null
     : http.createServer((req, res) => {
         const host = req.headers.host?.split(':')[0] || 'localhost';
         res.writeHead(301, { Location: `https://${host}:${healthPort}${req.url || '/'}` });
@@ -253,35 +383,54 @@ export async function bootstrap() {
 
   if (secondaryServer) {
     secondaryServer.listen(secondaryPort, '0.0.0.0', () => {
-      if (isCloudProd) {
-        console.log(`🔒 Servidor HTTPS interno activo en puerto ${secondaryPort}`);
-      } else {
-        console.log(`🔄 Redireccionador HTTP → HTTPS activo en puerto ${secondaryPort}`);
-      }
+      console.log(`🔄 Redireccionador HTTP → HTTPS activo en puerto ${secondaryPort}`);
     });
   }
 
+  let pollingStarted = false;
   if (isCloudProd) {
-    const baseUrl = (process.env.RENDER_EXTERNAL_URL || 'https://centinela-asistente.onrender.com').replace(/\/$/, '');
-    const webhookUrl = `${baseUrl}/telegram-webhook`;
     await bot.init();
-    await bot.api.setWebhook(webhookUrl, {
-      secret_token: webhookSecret,
-      drop_pending_updates: false,
-    });
-    console.log(`\n✅ Centinela en línea (Webhook Cloud) como @${bot.botInfo.username}`);
-    console.log(`🔗 Webhook registrado en: ${webhookUrl}`);
+    await ensureCloudWebhook(true);
+    console.log(`\n✅ Centinela en línea (Webhook Cloud 24/7) como @${bot.botInfo.username}`);
+    console.log(`🔗 Webhook registrado en: ${cloudWebhookUrl}`);
   } else {
-    bot.start({
-      onStart: (botInfo) => {
-        console.log(`\n✅ Centinela en línea y escuchando activamente como @${botInfo.username}`);
-        console.log(`📲 Abre Telegram y envía /start a @${botInfo.username} para comenzar.`);
-      },
-    });
+    const usingDedicatedLocalBot = Boolean(localDedicatedToken);
+    let canStartPolling = true;
+    if (!usingDedicatedLocalBot) {
+      try {
+        const wh = await bot.api.getWebhookInfo();
+        if (wh.url && config.ALLOW_LOCAL_WEBHOOK_OVERRIDE !== 'true') {
+          canStartPolling = false;
+          console.warn(
+            `⚠️ [Protección 24/7] El bot ya tiene webhook activo en "${wh.url}". No se iniciará polling local para evitar dejar el bot muerto al apagar la PC.`,
+          );
+          console.warn(
+            '   Usa TELEGRAM_LOCAL_BOT_TOKEN en .env (segundo bot para PC) o ALLOW_LOCAL_WEBHOOK_OVERRIDE=true si quieres tomar control temporal en local.',
+          );
+        }
+      } catch (err) {
+        console.warn('⚠️ No se pudo consultar getWebhookInfo antes de polling:', err);
+      }
+    }
+
+    if (canStartPolling) {
+      pollingStarted = true;
+      bot.start({
+        onStart: (botInfo) => {
+          console.log(`\n✅ Centinela en línea (Polling Local) como @${botInfo.username}`);
+          console.log(`📲 Abre Telegram y envía /start a @${botInfo.username} para comenzar.`);
+        },
+      }).catch((err) => {
+        console.error('❌ El polling local de Telegram se detuvo:', err instanceof Error ? err.message : err);
+      });
+    }
   }
 
-  // --- NUEVO: Iniciar rutina autónoma después de que el bot está listo ---
-  runAutonomousRoutine(memory).catch((err) => {
+  // --- NUEVO: Pre-calentar MCP e iniciar rutina autónoma después de que el bot está listo ---
+  mcpManager.init().catch((err) => {
+    console.warn('⚠️ Error al pre-calentar MCP:', err);
+  });
+  runAutonomousRoutine(memory, isCloudProd ? () => ensureCloudWebhook(false) : undefined).catch((err) => {
     console.error('⚠️ Error al iniciar rutina autónoma (no bloquea el bot):', err);
   });
 
@@ -289,7 +438,9 @@ export async function bootstrap() {
     console.log('\n🛑 Deteniendo Centinela de forma segura...');
     healthServer.close();
     secondaryServer?.close();
-    await bot.stop();
+    if (pollingStarted) {
+      await bot.stop();
+    }
     process.exit(0);
   };
 

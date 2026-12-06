@@ -25,15 +25,6 @@
           "get_project"
         ]
       }
-    },
-    "filesystem": {
-      "type": "stdio",
-      "command": "npx",
-      "args": [
-        "-y",
-        "@modelcontextprotocol/server-filesystem",
-        "C:\\Users\\MiPc\\Desktop\\Nueva carpeta\\PROYECTOS\\centinela  asistente"
-      ]
     }
   },
   "policy": {
@@ -46,3 +37,4 @@
     ]
   }
 }
+

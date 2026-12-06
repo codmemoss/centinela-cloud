@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isCloudEnvironment } from '../config/env.js';
 
 export interface McpServerConfig {
   type: 'http' | 'stdio';
@@ -31,9 +32,19 @@ function interpolate(raw: string): string {
   return raw.replace(/\$\{([A-Z0-9_]+)\}/g, (_match, key: string) => process.env[key] ?? '');
 }
 
-function hasUnresolvedSecret(server: McpServerConfig): boolean {
+function isUnconfiguredHttpServer(server: McpServerConfig): boolean {
+  if (server.type !== 'http') return false;
+  const url = server.url?.trim() ?? '';
+  if (!url) return true;
+  if (isCloudEnvironment() && /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(url)) {
+    return true;
+  }
   if (!server.headers) return false;
-  return Object.values(server.headers).some((value) => /Bearer\s*$/.test(value.trim()));
+  return Object.entries(server.headers).some(([key, value]) => {
+    const v = value.trim();
+    if (/^authorization$/i.test(key) && (!v || /^Bearer\s*$/i.test(v))) return true;
+    return /Bearer\s*$/i.test(v);
+  });
 }
 
 /**
@@ -59,8 +70,8 @@ export function loadMcpConfig(): McpConfig {
     const servers: Record<string, McpServerConfig> = {};
 
     for (const [name, server] of Object.entries(parsed.servers ?? {})) {
-      if (hasUnresolvedSecret(server)) {
-        console.warn(`[MCP] Servidor "${name}" omitido: falta la variable de entorno del token.`);
+      if (isUnconfiguredHttpServer(server)) {
+        console.warn(`[MCP] Servidor "${name}" omitido: falta la URL o variable de entorno del token.`);
         continue;
       }
       // Adaptar rutas locales de Windows y usar binario global en Docker/Linux si está preinstalado
