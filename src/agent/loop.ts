@@ -17,10 +17,17 @@ import { telegramTools } from '../tools/telegram_tools.js';
 import { imageTools } from '../tools/image_tools.js';
 import { gmailTools } from '../tools/gmail_tools.js';
 import { n8nTools } from '../tools/n8n_tools.js';
+import { orchestratorTools } from '../tools/orchestrator_tools.js';
 import type { ToolDefinition } from '../tools/types.js';
 
 function getActiveLocalTools(): ToolDefinition[] {
-  const base: ToolDefinition[] = [...memoryTools, ...skillTools, ...telegramTools, ...imageTools];
+  const base: ToolDefinition[] = [
+    ...memoryTools,
+    ...skillTools,
+    ...telegramTools,
+    ...imageTools,
+    ...orchestratorTools,
+  ];
   if (hasActiveGmailConfig()) {
     base.push(...gmailTools);
   }

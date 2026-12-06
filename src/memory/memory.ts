@@ -467,6 +467,26 @@ export function getSharedMemoryUserId(userId: string): string {
   return userId;
 }
 
+let cachedSupabaseClient: SupabaseClient | null | undefined = undefined;
+
+/** Devuelve el cliente Supabase `service_role` compartido para módulos de servidor (o null sin config). */
+export function getSupabaseServiceClient(): SupabaseClient | null {
+  if (cachedSupabaseClient !== undefined) return cachedSupabaseClient;
+  if (!config.SUPABASE_URL || !supabaseKey) {
+    cachedSupabaseClient = null;
+    return null;
+  }
+  try {
+    cachedSupabaseClient = createClient(config.SUPABASE_URL, supabaseKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  } catch (err) {
+    console.error('No se pudo inicializar cliente Supabase compartido:', err);
+    cachedSupabaseClient = null;
+  }
+  return cachedSupabaseClient;
+}
+
 export function getMemoryStore(): IMemoryStore {
   if (!activeStore) {
     activeStore = new SupabaseMemoryStore();

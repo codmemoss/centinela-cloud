@@ -5,11 +5,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { webhookCallback } from 'grammy';
 import { config, isCloudEnvironment, isConfigValid, missingRequired } from './config/env.js';
-import { createTelegramBot } from './telegram/bot.js';
+import { createTelegramBot, splitMessageChunks } from './telegram/bot.js';
 import { getMemoryStore } from './memory/memory.js';
 import { runAgenticLoop } from './agent/loop.js';
 import { checkNewUnreadEmailsAndNotify } from './tools/gmail_tools.js';
 import { mcpManager } from './mcp/manager.js';
+import { agentRegistry } from './agents/registry.js';
 
 // utils
 function cleanFormatting(text: string): string {
@@ -268,14 +269,18 @@ export async function bootstrap() {
       return;
     }
 
-    if (req.method === 'POST' && reqPath === '/n8n-event') {
-      const secret = config.N8N_WEBHOOK_SECRET?.trim();
-      if (!secret) {
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'N8N_WEBHOOK_SECRET no configurado' }));
-        return;
-      }
-      if (!isValidSharedSecret(req.headers['x-centinela-secret'], secret)) {
+    if (req.method === 'POST' && (reqPath === '/n8n-event' || reqPath === '/agent-event')) {
+      const isAgentRoute = reqPath === '/agent-event';
+      const providedHeader = req.headers['x-centinela-secret'];
+      const providedSecret = Array.isArray(providedHeader) ? providedHeader[0] : (providedHeader || '');
+      const n8nSecret = config.N8N_WEBHOOK_SECRET?.trim() || '';
+
+      if (!providedSecret) {
+        if (!n8nSecret && !isAgentRoute) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'N8N_WEBHOOK_SECRET no configurado' }));
+          return;
+        }
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'No autorizado' }));
         return;
@@ -283,6 +288,29 @@ export async function bootstrap() {
 
       readJsonBody(req)
         .then(async (payload) => {
+          const agentName = typeof payload.agent === 'string' ? payload.agent.trim() : '';
+          let authorizedSource = 'n8n';
+          let secretMatches = Boolean(n8nSecret && isValidSharedSecret(providedSecret, n8nSecret));
+
+          if (!secretMatches && isAgentRoute && providedSecret) {
+            const matchedAgent = await agentRegistry.findAuthorizedAgentBySecret(providedSecret, agentName || undefined);
+            if (matchedAgent) {
+              secretMatches = true;
+              authorizedSource = `${matchedAgent.displayName} (${matchedAgent.name})`;
+            }
+          }
+
+          if (!secretMatches) {
+            if (!n8nSecret && !isAgentRoute) {
+              res.writeHead(503, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: 'N8N_WEBHOOK_SECRET no configurado' }));
+              return;
+            }
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'No autorizado' }));
+            return;
+          }
+
           const requestedId = typeof payload.chatId === 'string' ? payload.chatId.trim() : '';
           const targetId =
             requestedId && config.ALLOWED_TELEGRAM_USER_ID.includes(requestedId)
@@ -313,11 +341,24 @@ export async function bootstrap() {
 
           let finalMessage = title ? `${title}\n\n${bodyText}` : bodyText;
           if (mode === 'agent') {
-            const promptForAgent = `[Evento automático desde n8n] ${finalMessage}`;
-            finalMessage = cleanFormatting(await runAgenticLoop(targetId, promptForAgent));
+            const prefix = isAgentRoute ? `Reporte del agente ${agentName || authorizedSource}` : 'Evento automático desde n8n';
+            finalMessage = cleanFormatting(await runAgenticLoop(targetId, `[${prefix}] ${finalMessage}`));
+          } else if (isAgentRoute && agentName) {
+            finalMessage = `🤖 [${agentName}]\n${finalMessage}`;
           }
 
-          await bot.api.sendMessage(targetId, finalMessage.slice(0, 4000));
+          await agentRegistry.audit('inbound_event', {
+            route: reqPath,
+            source: agentName || authorizedSource,
+            mode,
+            targetId,
+          });
+
+          const chunks = splitMessageChunks(finalMessage, 4000);
+          for (const chunk of chunks.length > 0 ? chunks : [finalMessage.slice(0, 4000)]) {
+            await bot.api.sendMessage(targetId, chunk);
+          }
+
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, mode, targetId }));
         })
@@ -326,7 +367,7 @@ export async function bootstrap() {
             err && typeof err === 'object' && 'statusCode' in err && typeof (err as any).statusCode === 'number'
               ? (err as any).statusCode
               : 500;
-          const message = err instanceof Error ? err.message : 'Error procesando evento de n8n';
+          const message = err instanceof Error ? err.message : 'Error procesando evento entrante';
           if (!res.headersSent) {
             res.writeHead(status, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: message }));
