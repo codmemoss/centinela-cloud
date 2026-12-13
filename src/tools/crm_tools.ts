@@ -6,66 +6,81 @@
  * reales de `accounting_profit_splits`.
  */
 
-import { fetchProfitSummary, formatProfitAlert, parseProfitEvent } from '../services/crm_alerts.js';
+import { buildProfitReport, type GroupBy, type ReportPeriod } from '../services/reports.js';
+import { formatProfitAlert, parseProfitEvent } from '../services/crm_alerts.js';
 import type { ToolDefinition } from './types.js';
+
+const PERIODS: ReportPeriod[] = ['today', 'yesterday', 'week', 'month', 'year', 'all', 'days', 'custom'];
+const GROUPS: GroupBy[] = ['day', 'week', 'month', 'order', 'none'];
+
+function normalizePeriod(value: unknown): ReportPeriod {
+  const raw = String(value ?? '').trim().toLowerCase();
+  return (PERIODS as string[]).includes(raw) ? (raw as ReportPeriod) : 'month';
+}
+
+function normalizeGroup(value: unknown, fallback: GroupBy): GroupBy {
+  const raw = String(value ?? '').trim().toLowerCase();
+  return (GROUPS as string[]).includes(raw) ? (raw as GroupBy) : fallback;
+}
 
 export const crmTools: ToolDefinition[] = [
   {
     name: 'check_crm_profits',
     description:
-      'Consulta en vivo las ganancias registradas en el CRM/Supabase (accounting_profit_splits). ' +
+      'Consulta en vivo cuánto se ha ganado en el CRM/Supabase (accounting_profit_splits). ' +
       'Úsala SIEMPRE que Luis Guillermo pregunte por ganancias, utilidades, ventas, comisiones, ' +
-      'resultados del CRM o pida "monitorear el CRM". Nunca uses Gmail para esto.',
+      'resultados, reportes o pida "monitorear el CRM". Acepta periodo: today, yesterday, week, ' +
+      'month, year, all, days (con days=N) o custom (con from/to). Devuelve total, promedio, ' +
+      'desglose de reservas, mejor pedido, serie temporal y comparación con el periodo anterior. ' +
+      'Nunca uses Gmail para esto.',
     parameters: {
       type: 'object',
       properties: {
+        period: {
+          type: 'string',
+          description: 'Periodo del reporte: today, yesterday, week, month, year, all, days o custom.',
+          enum: PERIODS,
+        },
         days: {
           type: 'number',
-          description: 'Ventana en días a resumir (por defecto 30, máximo 365).',
+          description: 'Cantidad de días hacia atrás cuando period=days (por defecto 30, máximo 3650).',
+        },
+        from: {
+          type: 'string',
+          description: 'Fecha inicial para period=custom (YYYY-MM-DD o ISO 8601).',
+        },
+        to: {
+          type: 'string',
+          description: 'Fecha final para period=custom (YYYY-MM-DD o ISO 8601). Por defecto, ahora.',
+        },
+        order_id: {
+          type: 'string',
+          description: 'Filtra por un pedido concreto (coincidencia parcial en order_ref).',
+        },
+        group_by: {
+          type: 'string',
+          description: 'Agrupación del detalle: day, week, month, order o none.',
+          enum: GROUPS,
         },
         limit: {
           type: 'number',
-          description: 'Cantidad de operaciones recientes a listar (por defecto 10, máximo 50).',
+          description: 'Máximo de filas a leer de Supabase (por defecto 5000, máximo 10000).',
         },
       },
     },
     execute: async (args) => {
-      const summary = await fetchProfitSummary(Number(args.days) || 30, Number(args.limit) || 10);
-
-      if (!summary.ok) {
-        if (summary.reason === 'SUPABASE_NO_CONFIGURADO') {
-          return 'No puedo leer el CRM: falta SUPABASE_URL o SUPABASE_SERVICE_ROLE_KEY en el entorno.';
-        }
-        return `No pude consultar las ganancias del CRM ahora mismo (${summary.reason ?? 'error desconocido'}).`;
-      }
-
-      if (summary.count === 0) {
-        return `CRM sin ganancias registradas en los últimos ${summary.days} días. Total: $0.00 USD.`;
-      }
-
-      const lines = [
-        `Ganancias del CRM (últimos ${summary.days} días):`,
-        `- Operaciones: ${summary.count}`,
-        `- Ganancia neta acumulada: $${summary.totalUsd.toFixed(2)} USD`,
-        `- Promedio por operación: $${summary.averageUsd.toFixed(2)} USD`,
-        `- Última ganancia: ${summary.lastProfitAt ?? 'sin fecha'}`,
-        'Detalle reciente:',
-      ];
-
-      for (const row of summary.recent.slice(0, 8)) {
-        const event = parseProfitEvent({
-          event_type: 'PROFIT_RECORDED',
-          amount_usd: row.company_net_margin_usd,
-          order_id: row.order_ref,
-          timestamp: row.created_at,
-          tax_reserve_usd: row.tax_reserve_usd,
-        });
-        if (event) {
-          lines.push(`• ${event.orderId} → $${event.amountUsd.toFixed(2)} USD (${event.timestamp})`);
-        }
-      }
-
-      return lines.join('\n');
+      const period = normalizePeriod(args.period);
+      const fallbackGroup: GroupBy = period === 'today' || period === 'yesterday' ? 'none' : period === 'year' || period === 'all' ? 'month' : 'day';
+      const report = await buildProfitReport({
+        period,
+        days: Number(args.days) || undefined,
+        from: args.from ? String(args.from) : undefined,
+        to: args.to ? String(args.to) : undefined,
+        orderId: args.order_id ? String(args.order_id) : undefined,
+        groupBy: normalizeGroup(args.group_by, fallbackGroup),
+        limit: Number(args.limit) || undefined,
+      });
+      return report.text;
     },
   },
   {

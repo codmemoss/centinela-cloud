@@ -134,6 +134,9 @@ async function postToTelegram(text: string): Promise<Omit<ProfitDeliveryResult, 
   if (!token || !chatId) {
     return { ok: false, delivered: false, reason: 'TELEGRAM_NOT_CONFIGURED' };
   }
+  if (process.env.CENTINELA_ALERT_DRY_RUN === '1') {
+    return { ok: true, delivered: false, reason: 'DRY_RUN', chatId };
+  }
 
   const endpoint = `https://api.telegram.org/bot${token}/sendMessage`;
   const body = JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true });
@@ -184,7 +187,7 @@ async function postToTelegram(text: string): Promise<Omit<ProfitDeliveryResult, 
  * Entrega la alerta de ganancia por Telegram sin pasar por el LLM.
  * Se espera como máximo ~1.7 s (dos intentos de 1.5 s con 120 ms de pausa).
  */
-export async function deliverProfitAlert(raw: unknown): Promise<ProfitDeliveryResult> {
+export async function deliverProfitAlert(raw: unknown, force = false): Promise<ProfitDeliveryResult> {
   const startedAt = Date.now();
   const event = parseProfitEvent(raw);
   if (!event) {
@@ -194,8 +197,26 @@ export async function deliverProfitAlert(raw: unknown): Promise<ProfitDeliveryRe
     return { ok: false, delivered: false, reason: 'GANANCIA_NO_POSITIVA', latencyMs: Date.now() - startedAt };
   }
 
+  // Política anti-ruido: por debajo del mínimo se acumula en el reporte de 5 h.
+  const minUsd = Number(process.env.CENTINELA_INSTANT_ALERT_MIN_USD ?? 0);
+  if (!force && Number.isFinite(minUsd) && minUsd > 0 && event.amountUsd < minUsd) {
+    return {
+      ok: true,
+      delivered: false,
+      reason: `ACUMULADO_EN_DIGEST(<${minUsd}USD)`,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
   const text = formatProfitAlert(event);
   const result = await postToTelegram(text);
+  return { ...result, latencyMs: Date.now() - startedAt, text };
+}
+
+/** Envía texto plano por Telegram (usado por el digest y las alertas de umbral). */
+export async function sendTelegramText(text: string): Promise<ProfitDeliveryResult> {
+  const startedAt = Date.now();
+  const result = await postToTelegram(text.slice(0, 3500));
   return { ...result, latencyMs: Date.now() - startedAt, text };
 }
 

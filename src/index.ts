@@ -12,6 +12,8 @@ import { checkNewUnreadEmailsAndNotify } from './tools/gmail_tools.js';
 import { mcpManager } from './mcp/manager.js';
 import { agentRegistry } from './agents/registry.js';
 import { deliverProfitAlert } from './services/crm_alerts.js';
+import { buildProfitReport } from './services/reports.js';
+import { runNotificationCycle, startNotificationScheduler } from './services/notification_policy.js';
 
 // utils
 function cleanFormatting(text: string): string {
@@ -391,14 +393,15 @@ export async function bootstrap() {
       readJsonBody(req, 32 * 1024)
         .then(async (body) => {
           const startedAt = Date.now();
-          const result = await deliverProfitAlert(body);
+          const force = !isCloudProd && (req.url || '').includes('force=1');
+          const result = await deliverProfitAlert(body, force);
           console.log(
             `[Alerta ganancia] delivered=${result.delivered} latency=${result.latencyMs}ms reason=${result.reason ?? 'ok'}`,
           );
-          res.writeHead(result.delivered ? 200 : 502, { 'Content-Type': 'application/json' });
+          res.writeHead(result.ok ? 200 : 502, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              ok: result.delivered,
+              ok: result.ok,
               delivered: result.delivered,
               event_type: 'PROFIT_RECORDED',
               latency_ms: Date.now() - startedAt,
@@ -415,6 +418,65 @@ export async function bootstrap() {
           if (!res.headersSent) {
             res.writeHead(status, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: 'PROFIT_ALERT_ERROR' }));
+          }
+        });
+      return;
+    }
+
+    // Reporte de ganancias bajo demanda: GET /reports/profit?period=month&group_by=day
+    if (req.method === 'GET' && reqPath === '/reports/profit') {
+      const url = new URL(req.url || '/', 'http://localhost');
+      const providedHeader = req.headers['x-centinela-secret'];
+      const providedSecret =
+        (Array.isArray(providedHeader) ? providedHeader[0] : providedHeader) || url.searchParams.get('secret') || '';
+      if (!isValidSharedSecret(providedSecret, config.CENTINELA_SHARED_SECRET)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'SECRETO_INVALIDO' }));
+        return;
+      }
+
+      buildProfitReport({
+        period: (url.searchParams.get('period') as any) || undefined,
+        days: Number(url.searchParams.get('days')) || undefined,
+        from: url.searchParams.get('from') || undefined,
+        to: url.searchParams.get('to') || undefined,
+        orderId: url.searchParams.get('order_id') || undefined,
+        groupBy: (url.searchParams.get('group_by') as any) || undefined,
+      })
+        .then((report) => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: report.ok, window: report.window.label, totals: report.totals, text: report.text }));
+        })
+        .catch(() => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'REPORT_ERROR' }));
+          }
+        });
+      return;
+    }
+
+    // Dispara el digest (y la revisión de umbrales) bajo demanda.
+    if (req.method === 'POST' && reqPath === '/reports/digest') {
+      const url = new URL(req.url || '/', 'http://localhost');
+      const providedHeader = req.headers['x-centinela-secret'];
+      const providedSecret = Array.isArray(providedHeader) ? providedHeader[0] : (providedHeader || '');
+      if (!isValidSharedSecret(providedSecret, config.CENTINELA_SHARED_SECRET)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'SECRETO_INVALIDO' }));
+        return;
+      }
+
+      const force = url.searchParams.get('force') === '1';
+      runNotificationCycle(force)
+        .then((result) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        })
+        .catch((err: unknown) => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'DIGEST_ERROR' }));
           }
         });
       return;
@@ -515,6 +577,9 @@ export async function bootstrap() {
   runAutonomousRoutine(memory, isCloudProd ? () => ensureCloudWebhook(false) : undefined).catch((err) => {
     console.error('⚠️ Error al iniciar rutina autónoma (no bloquea el bot):', err);
   });
+
+  // Reporte general cada 5 h + alertas de umbral (una sola vez por umbral).
+  startNotificationScheduler();
 
   const shutdown = async () => {
     console.log('\n🛑 Deteniendo Centinela de forma segura...');

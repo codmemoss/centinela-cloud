@@ -111,7 +111,7 @@ export function buildSystemPrompt(): string {
   );
 
   extras.push(
-    '   - Estado del CRM y ganancias (regla estricta): si pide "monitorear el CRM", preguntar por ganancias, utilidades, ventas, comisiones, pedidos o resultados del negocio, llama PRIMERO a check_crm_profits y responde con esos datos de Supabase. Prohibido usar read_gmail o search_gmail para responder sobre el CRM o las ganancias.',
+    '   - Estado del CRM y ganancias (regla estricta): si pide "monitorear el CRM", preguntar por ganancias, utilidades, ventas, comisiones, pedidos o resultados del negocio, llama PRIMERO a check_crm_profits y responde con esos datos de Supabase. Prohibido usar read_gmail o search_gmail para responder sobre el CRM o las ganancias. Traduce el lenguaje natural al parámetro period: "hoy"→today, "ayer"→yesterday, "esta semana"→week, "este mes"→month, "este año"→year, "histórico/total"→all, "últimos N días"→days con days=N. Si pide un rango de fechas, usa period=custom con from/to. Si pide "por pedido" o "por día/mes", ajusta group_by. Responde SIEMPRE con el total ganado en dólares y el número de operaciones.',
   );
 
   extras.push(
