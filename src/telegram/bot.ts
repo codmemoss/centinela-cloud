@@ -7,7 +7,17 @@ import {
   isCloudEnvironment,
 } from '../config/env.js';
 import { whitelistMiddleware } from './middlewares/whitelist.js';
-import { runAgenticLoop } from '../agent/loop.js';
+import { runAgenticLoop, ConfirmationRequiredError, executeToolByName } from '../agent/loop.js';
+import {
+  clearPendingAction,
+  formatConfirmationMessage,
+  getPendingAction,
+  isAffirmation,
+  isNegation,
+  takePendingAction,
+  type PendingAction,
+} from '../services/confirmations.js';
+import { answerCrmRequest, detectCrmReportRequest } from '../services/crm_intent.js';
 import { transcribeAudio } from '../voice/stt.js';
 import { synthesizeSpeech } from '../voice/tts.js';
 import { getMemoryStore } from '../memory/memory.js';
@@ -277,6 +287,29 @@ async function analyzeVideoWithOpenRouter(videoPath: string): Promise<string> {
 
 // --- Handlers del bot ---
 
+/** Envía la solicitud de permiso con botones Sí/No. */
+async function sendConfirmationPrompt(ctx: Context, action: PendingAction): Promise<void> {
+  await ctx.reply(formatConfirmationMessage(action), {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '✅ Ejecutar', callback_data: 'confirm:yes' },
+          { text: '❌ Cancelar', callback_data: 'confirm:no' },
+        ],
+      ],
+    },
+  });
+}
+
+/** Si el error es una acción pendiente de permiso, la envía y devuelve true. */
+async function handleActionError(ctx: Context, error: unknown): Promise<boolean> {
+  if (error instanceof ConfirmationRequiredError) {
+    await sendConfirmationPrompt(ctx, error.action);
+    return true;
+  }
+  return false;
+}
+
 export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN): Bot<Context> {
   if (!botToken) {
     throw new Error('TELEGRAM_BOT_TOKEN es obligatorio para iniciar el bot.');
@@ -410,6 +443,38 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
     }
 
     try {
+      // 3.1. Confirmación de acciones: Sí/No antes de cualquier otra cosa.
+      const pending = await getPendingAction(userId);
+      if (pending) {
+        if (isAffirmation(userText)) {
+          const action = await takePendingAction(userId);
+          if (action) {
+            await ctx.replyWithChatAction('typing').catch(() => {});
+            const output = await executeToolByName(action.tool, action.args, userId);
+            await replyCleanInChunks(ctx, `✅ Ejecutado: ${action.summary}\n\n${output}`);
+            return;
+          }
+        } else if (isNegation(userText)) {
+          await clearPendingAction(userId);
+          await ctx.reply('❌ Acción cancelada. No se ejecutó nada.');
+          return;
+        } else {
+          await ctx.reply(
+            `⏳ Tengo una acción pendiente: ${pending.summary}\n\nResponde "Sí" para ejecutarla o "No" para cancelarla.`,
+          );
+          return;
+        }
+      }
+
+      // 3.2. Reporte del CRM bajo demanda, sin LLM: "revisa el CRM", "¿cuánto gané hoy?".
+      const crmQuery = detectCrmReportRequest(userText);
+      if (crmQuery) {
+        await ctx.replyWithChatAction('typing').catch(() => {});
+        const report = await answerCrmRequest(crmQuery);
+        await replyCleanInChunks(ctx, report);
+        return;
+      }
+
       await ctx.replyWithChatAction('typing').catch(() => {});
 
       const response = await runAgenticLoop(userId, userText);
@@ -424,8 +489,36 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
         }
       }
     } catch (error: any) {
+      if (await handleActionError(ctx, error)) return;
       console.error('❌ Error al procesar mensaje de texto:', error);
       await ctx.reply(`⚠️ Error al responder: ${error?.message || 'Error desconocido'}`).catch(() => {});
+    }
+  });
+
+  // 3.3. Botones de la solicitud de permiso.
+  bot.callbackQuery(/^confirm:(yes|no)$/, async (ctx) => {
+    const userId = ctx.from.id.toString();
+    await ctx.answerCallbackQuery().catch(() => {});
+
+    const action = await takePendingAction(userId);
+    if (!action) {
+      await ctx.reply('⚠️ No hay ninguna acción pendiente o ya caducó.');
+      return;
+    }
+
+    if (ctx.match[1] === 'no') {
+      await ctx
+        .editMessageText('❌ Acción cancelada. No se ejecutó nada.')
+        .catch(() => ctx.reply('❌ Acción cancelada. No se ejecutó nada.'));
+      return;
+    }
+
+    await ctx.editMessageText(`⏳ Ejecutando: ${action.summary}`).catch(() => {});
+    try {
+      const output = await executeToolByName(action.tool, action.args, userId);
+      await replyCleanInChunks(ctx, `✅ Acción ejecutada.\n\n${output}`);
+    } catch (err) {
+      await ctx.reply(`⚠️ Error al ejecutar la acción: ${err instanceof Error ? err.message : 'desconocido'}`);
     }
   });
 
@@ -499,6 +592,7 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
         }
       }
     } catch (error: any) {
+      if (await handleActionError(ctx, error)) return;
       console.error('❌ Error al procesar nota de voz:', error);
       await ctx.reply(`⚠️ Error al procesar audio: ${error?.message || 'Error desconocido'}`).catch(() => {});
     }
@@ -571,6 +665,7 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
         await replyCleanInChunks(ctx, `📸 Análisis de la imagen:\n${analysis}`);
       }
     } catch (error: any) {
+      if (await handleActionError(ctx, error)) return;
       console.error('❌ Error al procesar foto:', error);
       await ctx.reply(`⚠️ Error al procesar la foto: ${error?.message || 'Error desconocido'}`).catch(() => {});
     }
@@ -623,6 +718,7 @@ export function createTelegramBot(botToken: string = config.TELEGRAM_BOT_TOKEN):
         await replyCleanInChunks(ctx, `📹 Análisis del video:\n${analysis}`);
       }
     } catch (error: any) {
+      if (await handleActionError(ctx, error)) return;
       console.error('❌ Error al procesar video:', error);
       await ctx.reply(`⚠️ Error al procesar el video: ${error?.message || 'Error desconocido'}`).catch(() => {});
     }

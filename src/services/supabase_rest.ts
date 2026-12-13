@@ -65,3 +65,21 @@ export async function upsertRow(
     return false;
   }
 }
+
+/** Borra una fila por igualdad simple (`column=eq.value`). */
+export async function deleteRow(table: string, column: string, value: string): Promise<boolean> {
+  const base = baseUrl();
+  const headers = authHeaders();
+  if (!base || !headers) return false;
+
+  try {
+    const res = await fetch(`${base}/rest/v1/${table}?${encodeURIComponent(column)}=eq.${encodeURIComponent(value)}`, {
+      method: 'DELETE',
+      headers: { ...headers, Prefer: 'return=minimal' },
+      signal: AbortSignal.timeout(3000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

@@ -19,6 +19,7 @@ import { gmailTools } from '../tools/gmail_tools.js';
 import { n8nTools } from '../tools/n8n_tools.js';
 import { orchestratorTools } from '../tools/orchestrator_tools.js';
 import { crmTools } from '../tools/crm_tools.js';
+import { savePendingAction, toolRequiresConfirmation, type PendingAction } from '../services/confirmations.js';
 import type { ToolDefinition } from '../tools/types.js';
 
 function getActiveLocalTools(): ToolDefinition[] {
@@ -54,6 +55,38 @@ const LOCAL_TOOL_SCHEMAS: ToolSchema[] = LOCAL_TOOLS.map((t) => ({
     parameters: t.parameters,
   },
 }));
+
+/** Se lanza cuando una herramienta de acción necesita permiso explícito. */
+export class ConfirmationRequiredError extends Error {
+  constructor(public readonly action: PendingAction) {
+    super('CONFIRMACION_REQUERIDA');
+    this.name = 'ConfirmationRequiredError';
+  }
+}
+
+/**
+ * Ejecuta una herramienta por nombre sin pasar por el LLM ni por el gate.
+ * Se usa al confirmar una acción pendiente (el permiso ya se concedió).
+ */
+export async function executeToolByName(
+  name: string,
+  args: Record<string, unknown>,
+  userId: string,
+): Promise<string> {
+  const localTool = LOCAL_TOOL_MAP.get(name);
+  const output = localTool
+    ? await localTool.execute(args, { userId })
+    : await mcpManager.callTool(name, args);
+  const trimmed = output.length > MAX_TOOL_OUTPUT ? `${output.slice(0, MAX_TOOL_OUTPUT)}\n…(truncado)` : output;
+  return trimmed;
+}
+
+/** Gate único: lectura pasa; cualquier acción exige confirmación del operador. */
+async function guardToolExecution(name: string, args: Record<string, unknown>, userId: string): Promise<void> {
+  if (!toolRequiresConfirmation(name)) return;
+  const action = await savePendingAction(userId, name, args);
+  throw new ConfirmationRequiredError(action);
+}
 
 let aiClient: GoogleGenAI | null = null;
 
@@ -211,6 +244,7 @@ async function replyWithGemini(
           console.log(`[Gemini Tool] → ${name} ${JSON.stringify(args).slice(0, 200)}`);
 
           const localTool = LOCAL_TOOL_MAP.get(name);
+          await guardToolExecution(name, args, userId);
           const output = localTool
             ? await localTool.execute(args, { userId })
             : await mcpManager.callTool(name, args);
@@ -300,11 +334,8 @@ async function replyWithTools(
       const args = parseArguments(call.function.arguments);
       console.log(`[Tool] → ${call.function.name} ${JSON.stringify(args).slice(0, 200)}`);
 
-      const localTool = LOCAL_TOOL_MAP.get(call.function.name);
-      const output = localTool
-        ? await localTool.execute(args, { userId })
-        : await mcpManager.callTool(call.function.name, args);
-      const trimmed = output.length > MAX_TOOL_OUTPUT ? `${output.slice(0, MAX_TOOL_OUTPUT)}\n…(truncado)` : output;
+      await guardToolExecution(call.function.name, args, userId);
+      const trimmed = await executeToolByName(call.function.name, args, userId);
 
       console.log(`[Tool] ← ${call.function.name}: ${trimmed.slice(0, 160)}`);
       messages.push({ role: 'tool', tool_call_id: call.id, content: trimmed });
