@@ -44,6 +44,10 @@ const envSchema = z.object({
   N8N_API_KEY: z.string().optional(),
   N8N_WEBHOOK_SECRET: z.string().optional(),
 
+  // Alertas CRM -> Centinela (webhook determinista de ganancias)
+  CENTINELA_SHARED_SECRET: z.string().optional().default(''),
+  CENTINELA_ALERT_CHAT_ID: z.string().optional().default(''),
+
   // App
   PORT: z.coerce.number().default(3000),
   NODE_ENV: z.string().default('development'),
@@ -99,6 +103,8 @@ export const config: Config = result.success
       N8N_BASE_URL: process.env.N8N_BASE_URL,
       N8N_API_KEY: process.env.N8N_API_KEY,
       N8N_WEBHOOK_SECRET: process.env.N8N_WEBHOOK_SECRET,
+      CENTINELA_SHARED_SECRET: process.env.CENTINELA_SHARED_SECRET || '',
+      CENTINELA_ALERT_CHAT_ID: process.env.CENTINELA_ALERT_CHAT_ID || '',
       PORT: Number(process.env.PORT ?? 3000),
       NODE_ENV: process.env.NODE_ENV || 'development',
     };

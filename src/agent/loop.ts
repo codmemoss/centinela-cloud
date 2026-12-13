@@ -18,6 +18,7 @@ import { imageTools } from '../tools/image_tools.js';
 import { gmailTools } from '../tools/gmail_tools.js';
 import { n8nTools } from '../tools/n8n_tools.js';
 import { orchestratorTools } from '../tools/orchestrator_tools.js';
+import { crmTools } from '../tools/crm_tools.js';
 import type { ToolDefinition } from '../tools/types.js';
 
 function getActiveLocalTools(): ToolDefinition[] {
@@ -27,6 +28,8 @@ function getActiveLocalTools(): ToolDefinition[] {
     ...telegramTools,
     ...imageTools,
     ...orchestratorTools,
+    // CRM/Supabase siempre disponible: es la fuente de verdad de ganancias.
+    ...crmTools,
   ];
   if (hasActiveGmailConfig()) {
     base.push(...gmailTools);

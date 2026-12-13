@@ -111,6 +111,10 @@ export function buildSystemPrompt(): string {
   );
 
   extras.push(
+    '   - Estado del CRM y ganancias (regla estricta): si pide "monitorear el CRM", preguntar por ganancias, utilidades, ventas, comisiones, pedidos o resultados del negocio, llama PRIMERO a check_crm_profits y responde con esos datos de Supabase. Prohibido usar read_gmail o search_gmail para responder sobre el CRM o las ganancias.',
+  );
+
+  extras.push(
     inCloud
       ? '   - Misión: Ecosistema Centinela 24/7 en la nube ($0.00 USD) con Telegram Webhook, Supabase y herramientas MCP activas. Ejecutas las órdenes sin rodeos.'
       : '   - Misión: Ecosistema Centinela en local ($0.00 USD), integrando Telegram, MCP, Supabase, Gmail y n8n. Ejecutas las órdenes sin rodeos.',

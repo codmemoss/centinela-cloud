@@ -11,6 +11,7 @@ import { runAgenticLoop } from './agent/loop.js';
 import { checkNewUnreadEmailsAndNotify } from './tools/gmail_tools.js';
 import { mcpManager } from './mcp/manager.js';
 import { agentRegistry } from './agents/registry.js';
+import { deliverProfitAlert } from './services/crm_alerts.js';
 
 // utils
 function cleanFormatting(text: string): string {
@@ -376,10 +377,50 @@ export async function bootstrap() {
       return;
     }
 
-    if (reqPath === '/' || reqPath === '/health') {
-      if (isCloudProd) {
-        ensureCloudWebhook(false).catch(() => {});
+    // Webhook determinista de ganancias: CRM/Supabase -> Centinela -> Telegram.
+    // No pasa por el LLM ni por Gmail: plantilla fija y respuesta en < 2 s.
+    if (req.method === 'POST' && (reqPath === '/webhooks/profit' || reqPath === '/api/webhooks/centinela')) {
+      const providedHeader = req.headers['x-centinela-secret'];
+      const providedSecret = Array.isArray(providedHeader) ? providedHeader[0] : (providedHeader || '');
+      if (!isValidSharedSecret(providedSecret, config.CENTINELA_SHARED_SECRET)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'SECRETO_INVALIDO' }));
+        return;
       }
+
+      readJsonBody(req, 32 * 1024)
+        .then(async (body) => {
+          const startedAt = Date.now();
+          const result = await deliverProfitAlert(body);
+          console.log(
+            `[Alerta ganancia] delivered=${result.delivered} latency=${result.latencyMs}ms reason=${result.reason ?? 'ok'}`,
+          );
+          res.writeHead(result.delivered ? 200 : 502, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: result.delivered,
+              delivered: result.delivered,
+              event_type: 'PROFIT_RECORDED',
+              latency_ms: Date.now() - startedAt,
+              message_id: result.messageId ?? null,
+              reason: result.reason ?? null,
+            }),
+          );
+        })
+        .catch((err: unknown) => {
+          const status =
+            err && typeof err === 'object' && 'statusCode' in err && typeof (err as any).statusCode === 'number'
+              ? (err as any).statusCode
+              : 500;
+          if (!res.headersSent) {
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'PROFIT_ALERT_ERROR' }));
+          }
+        });
+      return;
+    }
+
+    if (reqPath === '/' || reqPath === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'ok',
