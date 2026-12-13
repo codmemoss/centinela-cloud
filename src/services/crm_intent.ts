@@ -8,7 +8,8 @@
  * y no se confunde con Gmail.
  */
 
-import { buildProfitReport, type ProfitQuery } from './reports.js';
+import { buildProfitReport, type ProfitQuery, resolveWindow } from './reports.js';
+import { verifyProfitData } from './verification.js';
 
 function normalize(text: string): string {
   return text
@@ -72,8 +73,31 @@ export function detectCrmReportRequest(text: string): ProfitQuery | null {
   return query;
 }
 
-/** Responde la consulta con el reporte formateado (sin LLM). */
+/** Responde la consulta con el reporte formateado (sin LLM), tras verificar los datos. */
 export async function answerCrmRequest(query: ProfitQuery): Promise<string> {
+  const window = resolveWindow(query);
+  const verification = await verifyProfitData(window.from, window.to);
+  if (!verification.ok) {
+    const lines = [
+      '🔍 VERIFICACIÓN DE DATOS FALLIDA',
+      '',
+      verification.message,
+      '',
+      'Detalle:',
+      ...verification.checks
+        .filter((c) => !c.passed || c.severity !== 'info')
+        .map((c) => `  ${c.passed ? '✅' : c.severity === 'critical' ? '❌' : '⚠️'} ${c.name}: ${c.detail ?? ''}`),
+      '',
+      'No se muestra el reporte hasta que los datos sean consistentes.',
+    ];
+    return lines.join('\n');
+  }
+
   const report = await buildProfitReport(query);
-  return report.text;
+  const lines = [
+    report.text,
+    '',
+    '🔍 Verificación: ✅ Datos validados (consistentes y reales).',
+  ];
+  return lines.join('\n');
 }

@@ -20,6 +20,7 @@ import { n8nTools } from '../tools/n8n_tools.js';
 import { orchestratorTools } from '../tools/orchestrator_tools.js';
 import { crmTools } from '../tools/crm_tools.js';
 import { savePendingAction, toolRequiresConfirmation, type PendingAction } from '../services/confirmations.js';
+import { verifyActionArgs } from '../services/verification.js';
 import type { ToolDefinition } from '../tools/types.js';
 
 function getActiveLocalTools(): ToolDefinition[] {
@@ -67,12 +68,23 @@ export class ConfirmationRequiredError extends Error {
 /**
  * Ejecuta una herramienta por nombre sin pasar por el LLM ni por el gate.
  * Se usa al confirmar una acción pendiente (el permiso ya se concedió).
+ * Vuelve a verificar los argumentos por seguridad.
  */
 export async function executeToolByName(
   name: string,
   args: Record<string, unknown>,
   userId: string,
 ): Promise<string> {
+  // Doble verificación: aunque ya se verificó al pedir permiso, re-chequeamos
+  const verification = verifyActionArgs(name, args);
+  if (!verification.ok) {
+    const detail = verification.checks
+      .filter((c: { passed: boolean }) => !c.passed)
+      .map((c: { name: string; detail?: string }) => `  ❌ ${c.name}: ${c.detail}`)
+      .join('\n');
+    throw new Error(`Argumentos inválidos al ejecutar ${name}:\n${detail}`);
+  }
+
   const localTool = LOCAL_TOOL_MAP.get(name);
   const output = localTool
     ? await localTool.execute(args, { userId })
@@ -84,6 +96,17 @@ export async function executeToolByName(
 /** Gate único: lectura pasa; cualquier acción exige confirmación del operador. */
 async function guardToolExecution(name: string, args: Record<string, unknown>, userId: string): Promise<void> {
   if (!toolRequiresConfirmation(name)) return;
+
+  // Verificar argumentos antes de pedir permiso
+  const verification = verifyActionArgs(name, args);
+  if (!verification.ok) {
+    const detail = verification.checks
+      .filter((c: { passed: boolean }) => !c.passed)
+      .map((c: { name: string; detail?: string }) => `  ❌ ${c.name}: ${c.detail}`)
+      .join('\n');
+    throw new Error(`Argumentos inválidos para ${name}:\n${detail}`);
+  }
+
   const action = await savePendingAction(userId, name, args);
   throw new ConfirmationRequiredError(action);
 }
